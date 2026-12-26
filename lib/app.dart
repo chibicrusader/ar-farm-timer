@@ -6,6 +6,7 @@ import 'models/farm_item.dart';
 import 'platform/pwa_bridge.dart';
 import 'screens/home_screen.dart';
 import 'services/catalog_service.dart';
+import 'services/event_alert_controller.dart';
 import 'services/push_service.dart';
 import 'services/timer_controller.dart';
 import 'theme/app_theme.dart';
@@ -17,11 +18,13 @@ class FarmTimerApp extends StatefulWidget {
     required this.catalog,
     this.bridge = const NoPwaBridge(),
     this.push,
+    this.eventAlerts,
   });
   final TimerController controller;
   final CatalogService catalog;
   final PwaBridge bridge;
   final PushAlertService? push;
+  final EventAlertController? eventAlerts;
 
   @override
   State<FarmTimerApp> createState() => _FarmTimerAppState();
@@ -36,6 +39,10 @@ class _FarmTimerAppState extends State<FarmTimerApp> {
     _items = widget.catalog.load();
     unawaited(widget.catalog.loadZones().then(widget.controller.farms.setZones));
     final info = widget.bridge.info;
+    final ev = widget.eventAlerts;
+    if (ev != null) {
+      unawaited(ev.load().then((_) => ev.startTicking()));
+    }
     unawaited(
       widget.controller.load().then((_) {
         widget.controller.startTicking();
@@ -61,6 +68,7 @@ class _FarmTimerAppState extends State<FarmTimerApp> {
   @override
   void dispose() {
     widget.controller.dispose();
+    widget.eventAlerts?.dispose();
     super.dispose();
   }
 
@@ -77,7 +85,13 @@ class _FarmTimerAppState extends State<FarmTimerApp> {
             return Scaffold(body: Center(child: Text('Failed to load farm_items.json:\n${snap.error}')));
           }
           if (!snap.hasData) return const Scaffold(body: Center(child: CircularProgressIndicator()));
-          return HomeScreen(controller: widget.controller, items: snap.data!, bridge: widget.bridge, push: widget.push);
+          return HomeScreen(
+            controller: widget.controller,
+            items: snap.data!,
+            bridge: widget.bridge,
+            push: widget.push,
+            eventAlerts: widget.eventAlerts,
+          );
         },
       ),
     );

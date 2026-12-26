@@ -16,10 +16,11 @@
 
   // ===================================================================
   // NOTICE WORDING: the ONLY place this text lives.
-  // Version 2 (2026-10-29): Cloudflare bot-protection security cookie
-  // sentence added to the body (Cloudflare Pro, Super Bot Fight Mode).
-  // Version 1 agreements are asked again.
-  // If the text changes what people agree to, bump
+  // Saul's wording, approved by the user as written on 2026-10-29.
+  // Version 2: Cloudflare bot-protection security cookie sentence added to
+  // the body; approved by the user on 2026-10-29 (Cloudflare Pro, Super Bot
+  // Fight Mode). Version 1 agreements are asked again.
+  // If the approved text changes what the user agrees to, bump
   // CONSENT_VERSION so everyone is asked again.
   // ===================================================================
   var CONSENT_VERSION = 2;

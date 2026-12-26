@@ -6,6 +6,7 @@
 // anything missed. See README.md for endpoints and deployment.
 
 import { sendWebPush, validateSubscriptionKeys } from './webpush.js';
+import { dueEventAlerts, validateEventPrefs, eventAlertTitle } from './events.js';
 
 const MAX_ALERTS_PER_SUB = 300;
 // Most ids one /schedule or /cancel request may touch (alerts + cancels).
@@ -15,6 +16,8 @@ const MAX_IDS_PER_REQUEST = 300;
 // push-service latency (APNs/FCM typically 0.2-2 s).
 const EARLY_MS = 1000;
 const LOG_RETENTION_MS = 7 * 24 * 3600 * 1000;
+const EVENT_SENT_RETENTION_MS = 2 * 24 * 3600 * 1000;
+const EVENT_WINDOW_MS = 3 * 60 * 1000;
 const MAX_FUTURE_MS = 35 * 24 * 3600 * 1000;
 // Alerts older than this are rejected (the app only sends future alerts).
 const MAX_PAST_MS = 24 * 3600 * 1000;
@@ -359,10 +362,14 @@ export async function pruneSubscriptions(env, now = Date.now()) {
     env.DB.prepare(
       `DELETE FROM subscriptions WHERE ${seen} < ?1
          OR (NOT EXISTS (SELECT 1 FROM alerts a WHERE a.sub_id = subscriptions.id)
+             AND NOT EXISTS (SELECT 1 FROM event_prefs ep WHERE ep.sub_id = subscriptions.id AND ep.enabled = 1)
              AND (${seen} < ?2 OR (last_seen <= created_at AND created_at < ?3)))`,
     ).bind(now - RETAIN_MAX_MS, now - RETAIN_IDLE_MS, now - RETAIN_UNACTIVATED_MS),
     env.DB.prepare('DELETE FROM alerts WHERE fire_at <= ?1 AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id = alerts.sub_id)')
       .bind(now),
+    env.DB.prepare('DELETE FROM event_prefs WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id = event_prefs.sub_id)'),
+    env.DB.prepare('DELETE FROM event_sent WHERE sent_at < ?1 OR NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id = event_sent.sub_id)')
+      .bind(now - EVENT_SENT_RETENTION_MS),
   ]);
   const removed = res[1]?.meta?.changes ?? 0;
   if (removed) console.log('pruned subscriptions', removed);
@@ -512,8 +519,8 @@ async function scheduleRoute(c) {
   const { env, now, body } = c;
   await writeLimit(c);
   const sub = await requireSub(env, body.subscriptionId);
-  const alerts = parseAlerts(body.alerts, now, env);
-  const cancel = parseIds(body.cancel);
+  const alerts = parseAlerts(body.alerts, now, env).filter((a) => !a.id.startsWith('evt:'));
+  const cancel = parseIds(body.cancel).filter((id) => !id.startsWith('evt:'));
   if (alerts.length + cancel.length > MAX_IDS_PER_REQUEST) throw new HttpError(400, 'too many alerts');
   if (alerts.length) {
     // Alerts this request replaces or cancels don't count twice.
@@ -549,9 +556,9 @@ async function syncRoute(c) {
   const { env, now, body } = c;
   await writeLimit(c);
   const sub = await requireSub(env, body.subscriptionId);
-  const alerts = parseAlerts(body.alerts, now, env).filter((a) => a.fireAt > now - 60_000);
+  const alerts = parseAlerts(body.alerts, now, env).filter((a) => a.fireAt > now - 60_000 && !a.id.startsWith('evt:'));
   await env.DB.batch([
-    env.DB.prepare('DELETE FROM alerts WHERE sub_id = ?1 AND id NOT IN (SELECT value FROM json_each(?2))')
+    env.DB.prepare("DELETE FROM alerts WHERE sub_id = ?1 AND id NOT LIKE 'evt:%' AND id NOT IN (SELECT value FROM json_each(?2))")
       .bind(sub.id, JSON.stringify(alerts.map((a) => a.id))),
     ...upsertStatements(env, sub.id, alerts),
     ...touchStatements(env, sub, now, alerts.length > 0),
@@ -578,6 +585,44 @@ async function testRoute(c) {
   return { pushStatus: status, pushMs };
 }
 
+async function eventPrefsRoute(c) {
+  const { env, now, body } = c;
+  await writeLimit(c);
+  const sub = await requireSub(env, body.subscriptionId);
+  const parsed = validateEventPrefs(body);
+  if (parsed.error) throw new HttpError(400, parsed.error);
+  const { enabled, server, events, leads } = parsed.value;
+  const enabledInt = enabled ? 1 : 0;
+  const eventsJson = JSON.stringify(events);
+  const leadsJson = JSON.stringify(leads);
+  const existing = await env.DB.prepare(
+    'SELECT enabled, server, events, leads FROM event_prefs WHERE sub_id = ?1',
+  ).bind(sub.id).first();
+  if (
+    existing
+    && Number(existing.enabled) === enabledInt
+    && existing.server === server
+    && existing.events === eventsJson
+    && existing.leads === leadsJson
+  ) {
+    return { ok: true, enabled, server, events, leads, changed: false };
+  }
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO event_prefs (sub_id, enabled, server, events, leads, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT (sub_id) DO UPDATE SET
+         enabled = excluded.enabled,
+         server = excluded.server,
+         events = excluded.events,
+         leads = excluded.leads,
+         updated_at = excluded.updated_at`,
+    ).bind(sub.id, enabledInt, server, eventsJson, leadsJson, now),
+    ...touchStatements(env, sub, now, enabled),
+  ]);
+  return { ok: true, enabled, server, events, leads, changed: true };
+}
+
 async function unsubscribeRoute(c) {
   await writeLimit(c);
   const sub = await requireSub(c.env, c.body.subscriptionId);
@@ -591,6 +636,7 @@ const POST_ROUTES = new Map([
   ['/schedule', scheduleRoute],
   ['/cancel', cancelRoute],
   ['/sync', syncRoute],
+  ['/event-prefs', eventPrefsRoute],
   ['/test', testRoute],
   ['/unsubscribe', unsubscribeRoute],
 ]);
@@ -613,6 +659,8 @@ async function handle(request, env, ctx) {
 async function deleteSub(env, id) {
   await env.DB.batch([
     env.DB.prepare('DELETE FROM alerts WHERE sub_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM event_prefs WHERE sub_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM event_sent WHERE sub_id = ?').bind(id),
     env.DB.prepare('DELETE FROM subscriptions WHERE id = ?').bind(id),
   ]);
 }
@@ -692,6 +740,8 @@ export async function sendDue(env, now = Date.now(), via = 'cron') {
   if (deadSubs.size) {
     const dead = JSON.stringify([...deadSubs]);
     stmts.push(env.DB.prepare('DELETE FROM alerts WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
+    stmts.push(env.DB.prepare('DELETE FROM event_prefs WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
+    stmts.push(env.DB.prepare('DELETE FROM event_sent WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
     stmts.push(env.DB.prepare('DELETE FROM subscriptions WHERE id IN (SELECT value FROM json_each(?1))').bind(dead));
   }
   if (stmts.length) await env.DB.batch(stmts);
@@ -704,6 +754,108 @@ export async function sendDue(env, now = Date.now(), via = 'cron') {
     ).bind(JSON.stringify(deliveries), via).run().catch(() => {});
   }
   if (log.length) console.log('sent', JSON.stringify({ ...stats, log }));
+  return stats;
+}
+
+/**
+ * Sends due In-Game Event & World Boss push alerts for opted-in subscriptions.
+ * Deduplicates via `event_sent` (INSERT OR IGNORE) and tags notifications with
+ * `evt:<eventId>` so farm timer alerts are never overwritten. Exported for tests.
+ */
+export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget = SEND_LIMIT) {
+  const stats = { due: 0, sent: 0, failed: 0, gone: 0 };
+  if (budget <= 0) return stats;
+  const { results: rows } = await env.DB.prepare(
+    `SELECT ep.sub_id, ep.server, ep.events, ep.leads, s.endpoint, s.p256dh, s.auth
+       FROM event_prefs ep
+       JOIN subscriptions s ON s.id = ep.sub_id
+      WHERE ep.enabled = 1`,
+  ).all();
+  if (!rows || !rows.length) return stats;
+
+  const windowStart = now - EVENT_WINDOW_MS;
+  const windowEnd = now + EARLY_MS;
+  const candidates = [];
+  for (const row of rows) {
+    let eventIds;
+    let leads;
+    try {
+      eventIds = JSON.parse(row.events);
+      leads = JSON.parse(row.leads);
+    } catch {
+      continue;
+    }
+    const due = dueEventAlerts(row.server, eventIds, leads, windowStart, windowEnd);
+    for (const d of due) {
+      candidates.push({ row, ...d });
+    }
+  }
+  if (!candidates.length) return stats;
+
+  // Skip already-sent (sub_id, event_id, occurrence_utc, lead) tuples before making push subrequests.
+  const { results: already } = await env.DB.prepare(
+    'SELECT sub_id, event_id, occurrence_utc, lead FROM event_sent WHERE sent_at >= ?1',
+  ).bind(now - EVENT_WINDOW_MS * 3).all();
+  const sentKeys = new Set(
+    (already || []).map((r) => `${r.sub_id}|${r.event_id}|${r.occurrence_utc}|${r.lead}`),
+  );
+
+  const toSend = [];
+  for (const c of candidates) {
+    const key = `${c.row.sub_id}|${c.event.id}|${c.occurrenceUtc}|${c.lead}`;
+    if (sentKeys.has(key)) continue;
+    sentKeys.add(key);
+    toSend.push(c);
+    if (toSend.length >= budget) break;
+  }
+  stats.due = toSend.length;
+  if (!toSend.length) return stats;
+
+  const sentRows = [];
+  const deadSubs = new Set();
+  for (const c of toSend) {
+    const sub = { endpoint: c.row.endpoint, p256dh: c.row.p256dh, auth: c.row.auth };
+    const serverLabel = c.row.server === 'ru' ? 'EU (RU)' : 'NA';
+    const alert = {
+      id: `evt:${c.event.id}`,
+      title: eventAlertTitle(c.event.name, c.lead),
+      body: `${c.event.categoryLabel} · ${serverLabel} server`,
+      url: env.APP_URL,
+    };
+    let status = 0;
+    try {
+      status = await pushTo(sub, alert, env);
+    } catch {
+      status = 0;
+    }
+    if (status >= 200 && status < 300) {
+      stats.sent++;
+      sentRows.push({ s: c.row.sub_id, e: c.event.id, o: c.occurrenceUtc, l: c.lead, t: now });
+    } else if (status === 404 || status === 410) {
+      stats.gone++;
+      deadSubs.add(c.row.sub_id);
+    } else {
+      stats.failed++;
+    }
+  }
+
+  const stmts = [];
+  if (sentRows.length) {
+    stmts.push(env.DB.prepare(
+      `INSERT OR IGNORE INTO event_sent (sub_id, event_id, occurrence_utc, lead, sent_at)
+       SELECT json_extract(value, '$.s'), json_extract(value, '$.e'), json_extract(value, '$.o'),
+         json_extract(value, '$.l'), json_extract(value, '$.t') FROM json_each(?1)`,
+    ).bind(JSON.stringify(sentRows)));
+  }
+  if (deadSubs.size) {
+    const dead = JSON.stringify([...deadSubs]);
+    stmts.push(env.DB.prepare('DELETE FROM alerts WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
+    stmts.push(env.DB.prepare('DELETE FROM event_prefs WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
+    stmts.push(env.DB.prepare('DELETE FROM event_sent WHERE sub_id IN (SELECT value FROM json_each(?1))').bind(dead));
+    stmts.push(env.DB.prepare('DELETE FROM subscriptions WHERE id IN (SELECT value FROM json_each(?1))').bind(dead));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  if (stats.sent || stats.failed || stats.gone) console.log('event-sent', JSON.stringify({ via, ...stats }));
   return stats;
 }
 
@@ -763,7 +915,14 @@ export class AlertScheduler {
     if (this.running) return this.running;
     this.running = (async () => {
       try {
-        const stats = await sendDue(this.env, Date.now(), via);
+        const now = Date.now();
+        const stats = await sendDue(this.env, now, via);
+        const remaining = Math.max(0, SEND_LIMIT - stats.due);
+        if (remaining > 0) {
+          const evStats = await sendDueEvents(this.env, now, via, remaining);
+          stats.eventDue = evStats.due;
+          stats.eventSent = evStats.sent;
+        }
         await this.arm(stats.failed > 0 ? Date.now() + 30_000 : null);
         await this.maintain();
         return stats;
@@ -846,7 +1005,11 @@ export default {
     const work = env.SCHEDULER
       ? env.SCHEDULER.get(env.SCHEDULER.idFromName('global')).fetch('https://scheduler/tick', { method: 'POST' })
           .then((r) => r.json())
-      : sendDue(env, Date.now(), 'cron');
+      : sendDue(env, Date.now(), 'cron').then(async (s) => {
+          const rem = Math.max(0, SEND_LIMIT - s.due);
+          if (rem > 0) await sendDueEvents(env, Date.now(), 'cron', rem);
+          return s;
+        });
     ctx.waitUntil(
       work
         .then((s) => { if (s && s.due) console.log('cron', JSON.stringify(s)); })

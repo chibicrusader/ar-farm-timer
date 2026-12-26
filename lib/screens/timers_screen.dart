@@ -66,7 +66,7 @@ class TimersScreen extends StatelessWidget {
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(ctx, 'keep'), child: const Text('Keep timers')),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.overdue),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.overdue, foregroundColor: AppColors.parchment),
             onPressed: () => Navigator.pop(ctx, 'all'),
             child: Text('Delete $count timer(s)'),
           ),
@@ -89,100 +89,321 @@ class TimersScreen extends StatelessWidget {
           return Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(32),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.agriculture, size: 64, color: AppColors.goldDim),
-                  const SizedBox(height: 12),
-                  const Text('No active timers', style: TextStyle(fontSize: 18)),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'Pick something you planted from the catalog to start tracking it.',
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    onPressed: onBrowse,
-                    icon: const Icon(Icons.menu_book),
-                    label: const Text('Browse catalog'),
-                  ),
-                ],
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 420),
+                padding: const EdgeInsets.all(28),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: AppColors.borderWood),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 68,
+                      height: 68,
+                      decoration: BoxDecoration(
+                        color: AppColors.gold.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: AppColors.borderGold),
+                      ),
+                      child: const Icon(Icons.agriculture, size: 36, color: AppColors.goldBright),
+                    ),
+                    const SizedBox(height: 16),
+                    Text('No active timers', style: AppTypography.display(fontSize: 20)),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Pick something you planted from the catalog to start tracking it.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppColors.textSecondary, height: 1.4),
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton.icon(
+                      onPressed: onBrowse,
+                      icon: const Icon(Icons.menu_book),
+                      label: const Text('Browse catalog'),
+                    ),
+                  ],
+                ),
               ),
             ),
           );
         }
+
         final ready = controller.countWhere(TimerStatus.ready);
         final overdue = controller.countWhere(TimerStatus.overdue);
         final farms = controller.farms;
         final grouped = farms.grouped;
-        Widget card(FarmTimer t) => TimerCard(
-          key: ValueKey(t.id),
-          timer: t,
-          now: now,
-          showLabel: !grouped,
-          onHarvest: () => _harvest(context, t),
-          onDelete: () => _confirmDelete(context, t),
-        );
-        return ListView(
-          padding: const EdgeInsets.only(bottom: 88),
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Wrap(
-                      spacing: 16,
-                      runSpacing: 4,
-                      children: [
-                        Text('${timers.length} active'),
-                        if (ready > 0) Text('$ready ready', style: const TextStyle(color: AppColors.ready)),
-                        if (overdue > 0) Text('$overdue withered', style: const TextStyle(color: AppColors.overdue)),
-                        Text(
-                          controller.notifications.mode.description,
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: AppColors.goldDim),
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final desktop = width >= 760;
+            final padH = desktop ? 22.0 : 12.0;
+
+            int columnsFor(int count) {
+              if (width >= 1040) return count == 2 ? 2 : 3;
+              if (width >= 660) return 2;
+              return 1;
+            }
+
+            Widget buildGrid(List<FarmTimer> list, {required bool showLabel}) {
+              final cols = columnsFor(list.length);
+              if (cols == 1) {
+                return Column(
+                  children: [
+                    for (var i = 0; i < list.length; i++) ...[
+                      TimerCard(
+                        key: ValueKey(list[i].id),
+                        timer: list[i],
+                        now: now,
+                        showLabel: showLabel,
+                        compact: true,
+                        onHarvest: () => _harvest(context, list[i]),
+                        onDelete: () => _confirmDelete(context, list[i]),
+                      ),
+                      if (i < list.length - 1) const SizedBox(height: 10),
+                    ],
+                  ],
+                );
+              }
+              final rows = <Widget>[];
+              for (var i = 0; i < list.length; i += cols) {
+                final slice = list.sublist(i, (i + cols).clamp(0, list.length));
+                rows.add(
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (var j = 0; j < cols; j++) ...[
+                        Expanded(
+                          child: j < slice.length
+                              ? TimerCard(
+                                  key: ValueKey(slice[j].id),
+                                  timer: slice[j],
+                                  now: now,
+                                  showLabel: showLabel,
+                                  onHarvest: () => _harvest(context, slice[j]),
+                                  onDelete: () => _confirmDelete(context, slice[j]),
+                                )
+                              : const SizedBox.shrink(),
                         ),
+                        if (j < cols - 1) const SizedBox(width: 12),
                       ],
-                    ),
+                    ],
                   ),
-                  SegmentedButton<bool>(
-                    key: const Key('viewToggle'),
-                    showSelectedIcon: false,
-                    style: const ButtonStyle(visualDensity: VisualDensity.compact),
-                    segments: const [
-                      ButtonSegment(value: true, icon: Icon(Icons.yard_outlined, size: 18), tooltip: 'Group by farm'),
-                      ButtonSegment(
-                        value: false,
-                        icon: Icon(Icons.format_list_bulleted, size: 18),
-                        tooltip: 'Soonest first',
+                );
+                if (i + cols < list.length) rows.add(const SizedBox(height: 12));
+              }
+              return Column(children: rows);
+            }
+
+            return ListView(
+              padding: EdgeInsets.fromLTRB(padH, desktop ? 20 : 12, padH, 92),
+              children: [
+                // Header row: Title + Summary Pills + Toggle + Browse CTA
+                if (desktop)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Active Farm Timers', style: AppTypography.display(fontSize: 23)),
+                            const SizedBox(height: 8),
+                            _StatusSummaryStrip(
+                              active: timers.length,
+                              ready: ready,
+                              overdue: overdue,
+                              modeNote: controller.notifications.mode.description,
+                              compact: false,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      _ViewModeToggle(grouped: grouped, onChanged: farms.setGrouped, compact: false),
+                      const SizedBox(width: 10),
+                      FilledButton.icon(
+                        onPressed: onBrowse,
+                        icon: const Icon(Icons.add, size: 18),
+                        label: const Text('Browse Catalog'),
                       ),
                     ],
-                    selected: {grouped},
-                    onSelectionChanged: (v) => farms.setGrouped(v.first),
+                  )
+                else
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _StatusSummaryStrip(
+                              active: timers.length,
+                              ready: ready,
+                              overdue: overdue,
+                              modeNote: controller.notifications.mode.description,
+                              compact: true,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          _ViewModeToggle(grouped: grouped, onChanged: farms.setGrouped, compact: true),
+                        ],
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-            if (!grouped)
-              for (final t in timers) card(t)
-            else
-              for (final g in groupByFarm(timers)) ...[
-                _FarmHeader(
-                  key: ValueKey('farmHeader:${g.name ?? ''}'),
-                  name: g.name,
-                  ready: g.timers.where((t) => TimerMath.status(t, now) != TimerStatus.growing).length,
-                  total: g.timers.length,
-                  collapsed: farms.isCollapsed(g.name ?? ''),
-                  onToggle: () => farms.toggleCollapsed(g.name ?? ''),
-                  onRename: g.name == null ? null : () => _renameFarm(context, g.name!),
-                  onDelete: g.name == null ? null : () => _deleteFarm(context, g.name!, g.timers.length),
-                ),
-                if (!farms.isCollapsed(g.name ?? ''))
-                  for (final t in g.timers) card(t),
+
+                SizedBox(height: desktop ? 18 : 10),
+
+                if (!grouped)
+                  buildGrid(timers, showLabel: true)
+                else
+                  for (final g in groupByFarm(timers)) ...[
+                    _FarmHeader(
+                      key: ValueKey('farmHeader:${g.name ?? ''}'),
+                      name: g.name,
+                      ready: g.timers.where((t) => TimerMath.status(t, now) != TimerStatus.growing).length,
+                      total: g.timers.length,
+                      collapsed: farms.isCollapsed(g.name ?? ''),
+                      onToggle: () => farms.toggleCollapsed(g.name ?? ''),
+                      onRename: g.name == null ? null : () => _renameFarm(context, g.name!),
+                      onDelete: g.name == null ? null : () => _deleteFarm(context, g.name!, g.timers.length),
+                    ),
+                    if (!farms.isCollapsed(g.name ?? '')) ...[
+                      SizedBox(height: desktop ? 8 : 4),
+                      buildGrid(g.timers, showLabel: false),
+                      SizedBox(height: desktop ? 16 : 8),
+                    ],
+                  ],
               ],
-          ],
+            );
+          },
         );
       },
+    );
+  }
+}
+
+class _StatusSummaryStrip extends StatelessWidget {
+  const _StatusSummaryStrip({
+    required this.active,
+    required this.ready,
+    required this.overdue,
+    required this.modeNote,
+    required this.compact,
+  });
+
+  final int active;
+  final int ready;
+  final int overdue;
+  final String modeNote;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        _SummaryPill(label: '$active active', color: AppColors.textSecondary, bg: AppColors.surfaceHigh),
+        if (ready > 0)
+          _SummaryPill(
+            label: compact ? '$ready ready' : '$ready ready to harvest',
+            color: AppColors.ready,
+            bg: AppColors.ready.withValues(alpha: 0.14),
+            border: AppColors.ready.withValues(alpha: 0.45),
+            dot: true,
+          ),
+        if (overdue > 0)
+          _SummaryPill(
+            label: '$overdue withered',
+            color: AppColors.overdue,
+            bg: AppColors.overdue.withValues(alpha: 0.14),
+            border: AppColors.overdue.withValues(alpha: 0.45),
+            dot: true,
+          ),
+        if (!compact)
+          Text(modeNote, style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
+      ],
+    );
+  }
+}
+
+class _SummaryPill extends StatelessWidget {
+  const _SummaryPill({
+    required this.label,
+    required this.color,
+    required this.bg,
+    this.border,
+    this.dot = false,
+  });
+
+  final String label;
+  final Color color;
+  final Color bg;
+  final Color? border;
+  final bool dot;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: border ?? AppColors.borderWood),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (dot) ...[
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 6),
+          ],
+          Text(
+            label,
+            style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ViewModeToggle extends StatelessWidget {
+  const _ViewModeToggle({required this.grouped, required this.onChanged, required this.compact});
+  final bool grouped;
+  final ValueChanged<bool> onChanged;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    return SegmentedButton<bool>(
+      key: const Key('viewToggle'),
+      showSelectedIcon: false,
+      style: const ButtonStyle(visualDensity: VisualDensity.compact),
+      segments: [
+        ButtonSegment(
+          value: true,
+          icon: compact ? const Icon(Icons.yard_outlined, size: 17) : null,
+          label: compact ? null : const Text('By Farm'),
+          tooltip: 'Group by farm',
+        ),
+        ButtonSegment(
+          value: false,
+          icon: compact ? const Icon(Icons.format_list_bulleted, size: 17) : null,
+          label: compact ? null : const Text('All Timers'),
+          tooltip: 'Soonest first',
+        ),
+      ],
+      selected: {grouped},
+      onSelectionChanged: (v) => onChanged(v.first),
     );
   }
 }
@@ -233,37 +454,48 @@ class _FarmHeader extends StatelessWidget {
     final theme = Theme.of(context);
     return InkWell(
       onTap: onToggle,
+      borderRadius: BorderRadius.circular(10),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 4, 2),
+        padding: const EdgeInsets.fromLTRB(4, 6, 0, 4),
         child: Row(
           children: [
-            Icon(collapsed ? Icons.chevron_right : Icons.expand_more, color: AppColors.goldDim),
+            Icon(collapsed ? Icons.chevron_right : Icons.expand_more, color: AppColors.goldDim, size: 20),
             const SizedBox(width: 4),
-            Icon(name == null ? Icons.help_outline : Icons.yard_outlined, size: 18, color: AppColors.gold),
+            Icon(name == null ? Icons.help_outline : Icons.yard_outlined, size: 17, color: AppColors.gold),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
                 name ?? 'No farm',
-                style: theme.textTheme.titleSmall?.copyWith(color: AppColors.gold, fontWeight: FontWeight.w600),
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: AppColors.goldBright,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 14.5,
+                ),
                 overflow: TextOverflow.ellipsis,
               ),
             ),
             Container(
               key: ValueKey('farmCount:${name ?? ''}'),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: ready > 0 ? AppColors.ready : AppColors.goldDim),
+                color: ready > 0 ? AppColors.ready.withValues(alpha: 0.14) : AppColors.surfaceHigh,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: ready > 0 ? AppColors.ready.withValues(alpha: 0.5) : AppColors.borderWood),
               ),
               child: Text(
                 '$ready/$total ready',
-                style: theme.textTheme.bodySmall?.copyWith(color: ready > 0 ? AppColors.ready : null),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: ready > 0 ? AppColors.ready : AppColors.textSecondary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 11.5,
+                ),
               ),
             ),
             if (onRename != null || onDelete != null)
               PopupMenuButton<String>(
                 key: ValueKey('farmMenu:${name ?? ''}'),
                 tooltip: 'Farm options',
+                iconColor: AppColors.textMuted,
                 onSelected: (v) => v == 'rename' ? onRename?.call() : onDelete?.call(),
                 itemBuilder: (_) => const [
                   PopupMenuItem(value: 'rename', child: Text('Rename farm')),
@@ -271,7 +503,7 @@ class _FarmHeader extends StatelessWidget {
                 ],
               )
             else
-              const SizedBox(width: 12),
+              const SizedBox(width: 8),
           ],
         ),
       ),

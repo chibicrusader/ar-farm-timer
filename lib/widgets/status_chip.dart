@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/farm_timer.dart';
 import '../theme/app_theme.dart';
 
+/// Semantic pill badge for timer status (Ready / Growing / LOST).
 class StatusChip extends StatelessWidget {
   const StatusChip(this.status, {super.key});
   final TimerStatus status;
@@ -13,24 +14,24 @@ class StatusChip extends StatelessWidget {
     final text = switch (status) {
       TimerStatus.growing => 'Growing',
       TimerStatus.ready => 'Ready',
-      TimerStatus.overdue => 'Withered / dead',
+      TimerStatus.overdue => 'LOST',
     };
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withValues(alpha: 0.6)),
+        color: color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.55)),
       ),
       child: Text(
         text,
-        style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+        style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.4),
       ),
     );
   }
 }
 
-/// Small outlined tag used in catalog rows.
+/// Small tinted pill tag used on timer cards and catalog rows.
 class TagChip extends StatelessWidget {
   const TagChip(this.text, {super.key, this.color});
   final String text;
@@ -40,12 +41,16 @@ class TagChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = color ?? AppColors.goldDim;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: c.withValues(alpha: 0.7)),
+        color: c.withValues(alpha: 0.13),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: c.withValues(alpha: 0.42)),
       ),
-      child: Text(text, style: TextStyle(color: c, fontSize: 11)),
+      child: Text(
+        text,
+        style: TextStyle(color: c, fontSize: 11, fontWeight: FontWeight.w600),
+      ),
     );
   }
 }

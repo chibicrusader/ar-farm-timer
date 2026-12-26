@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/farm_timer.dart';
+import '../models/game_event.dart';
 import '../util/log.dart';
 import 'notification_service.dart';
 import 'timer_math.dart';
@@ -78,6 +79,10 @@ class PushAlertService extends ChangeNotifier implements NotificationService {
 
   /// Opened when a notification is tapped.
   String? appUrl;
+
+  /// Optional provider of saved EventAlertPrefs so enabling or silently
+  /// re-linking Web Push syncs active event alerts once automatically.
+  EventAlertPrefs? Function()? eventPrefsProvider;
 
   String _serverUrl = '';
   String _fallbackUrl = '';
@@ -218,6 +223,10 @@ class PushAlertService extends ChangeNotifier implements NotificationService {
     lastError = null;
     notifyListeners();
     await syncAll(timers);
+    final ep = eventPrefsProvider?.call();
+    if (ep != null && ep.enabled && ep.canActivate) {
+      await saveEventPrefs(ep);
+    }
     return true;
   }
 
@@ -356,6 +365,10 @@ class PushAlertService extends ChangeNotifier implements NotificationService {
       lastError = null;
       notifyListeners();
       await syncAll(timers());
+      final ep = eventPrefsProvider?.call();
+      if (ep != null && ep.enabled && ep.canActivate) {
+        await saveEventPrefs(ep);
+      }
       return true;
     } catch (e) {
       logDebug('push: silent re-link failed', e);
@@ -484,6 +497,28 @@ class PushAlertService extends ChangeNotifier implements NotificationService {
     return _bestEffort('/sync', {
       'alerts': [for (final t in timers) ...alertsFor(t, now)],
     });
+  }
+
+  /// Saves optional In-Game Events & World Bosses preferences in one POST /event-prefs call.
+  /// Strictly a no-op (zero network calls) when Web Push is not active.
+  Future<bool> saveEventPrefs(EventAlertPrefs prefs) async {
+    if (!active) return false;
+    try {
+      await _callAsSubscriber('/event-prefs', prefs.toServerPayload());
+      if (lastError != null) {
+        lastError = null;
+        notifyListeners();
+      }
+      return true;
+    } on PushServerException catch (e) {
+      lastError = e.message;
+      if (e.status == 404 || e.status == 410) {
+        _subscriptionId = null;
+        await _prefs.remove(_kSub);
+      }
+      notifyListeners();
+      return false;
+    }
   }
 
   @override

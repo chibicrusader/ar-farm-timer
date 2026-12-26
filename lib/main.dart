@@ -5,6 +5,7 @@ import 'app.dart';
 import 'platform/pwa_bridge.dart';
 import 'services/alert_settings.dart';
 import 'services/catalog_service.dart';
+import 'services/event_alert_controller.dart';
 import 'services/farm_store.dart';
 import 'services/notification_service.dart';
 import 'services/push_service.dart';
@@ -29,11 +30,21 @@ Future<void> main() async {
       : null;
   final notifications = CompositeNotificationService([local, ?push]);
   await notifications.init();
+  final eventAlerts = EventAlertController(push: push);
+  push?.eventPrefsProvider = () => eventAlerts.saved;
   final controller = TimerController(
     repository: TimerRepository(),
     notifications: notifications,
     alertSettings: alertSettings,
     farms: FarmStore(),
   );
-  runApp(FarmTimerApp(controller: controller, catalog: CatalogService(), bridge: bridge, push: push));
+  runApp(
+    FarmTimerApp(
+      controller: controller,
+      catalog: CatalogService(),
+      bridge: bridge,
+      push: push,
+      eventAlerts: eventAlerts,
+    ),
+  );
 }
