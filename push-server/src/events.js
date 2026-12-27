@@ -12,6 +12,20 @@ export const VALID_LEADS = Object.freeze([0, 5, 10, 15, 30, 60]);
 const ALL_DAYS = Object.freeze([1, 2, 3, 4, 5, 6, 7]);
 
 export const CORE_EVENTS = Object.freeze([
+  Object.freeze({
+    id: 'daily_reset',
+    name: 'Daily Reset',
+    category: 'daily',
+    categoryLabel: 'Daily',
+    durationMin: 1,
+    kind: 'weekly',
+    na: Object.freeze([
+      Object.freeze({ days: ALL_DAYS, hour: 0, minute: 0 }),
+    ]),
+    ru: Object.freeze([
+      Object.freeze({ days: ALL_DAYS, hour: 0, minute: 0 }),
+    ]),
+  }),
   // Rifts (4-hour in-game clock)
   Object.freeze({
     id: 'cr_ynystere',
@@ -277,6 +291,39 @@ export function dueEventAlerts(server, eventIds, leads, windowStartMs, windowEnd
   return due;
 }
 
+
+/** Earliest occurrence whose final lead (min lead) fires at or after savedAtMs. */
+export function oneTimeTargetMs(eventId, server, savedAtMs, leads) {
+  if (!Array.isArray(leads) || !leads.length) return null;
+  const minLead = Math.min(...leads.map(Number));
+  const occs = occurrencesInWindow(eventId, server, savedAtMs - 24 * 3600 * 1000, savedAtMs + 8 * 24 * 3600 * 1000);
+  for (const occ of occs) {
+    const finalFire = occ - minLead * 60_000;
+    if (finalFire >= savedAtMs) return occ;
+  }
+  return null;
+}
+
+/** Parse stored one_time JSON. Array form has null targets (derive from updated_at). Object maps id -> occurrence ms. */
+export function parseStoredOneTime(raw) {
+  let value = raw;
+  if (typeof raw === 'string') {
+    try { value = JSON.parse(raw); } catch { return {}; }
+  }
+  const out = {};
+  if (Array.isArray(value)) {
+    for (const id of value) if (typeof id === 'string') out[id] = null;
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    for (const [id, occ] of Object.entries(value)) {
+      if (typeof occ === 'number' && Number.isFinite(occ)) out[id] = occ;
+      else if (occ == null) out[id] = null;
+    }
+  }
+  return out;
+}
+
 /** Validates and canonicalizes a POST /event-prefs payload. Throws error message string on invalid input. */
 export function validateEventPrefs(body) {
   if (typeof body.enabled !== 'boolean') return { error: 'enabled must be a boolean' };
@@ -310,12 +357,26 @@ export function validateEventPrefs(body) {
     return { error: 'pick at least one lead time before activating' };
   }
 
+  let oneTime = [];
+  if (body.oneTime !== undefined && body.oneTime !== null) {
+    if (!Array.isArray(body.oneTime)) return { error: 'oneTime must be an array' };
+    const oneSet = new Set();
+    for (const raw of body.oneTime) {
+      if (typeof raw !== 'string' || !CORE_EVENTS_BY_ID.has(raw)) {
+        return { error: 'unknown oneTime event id: ' + String(raw).slice(0, 40) };
+      }
+      if (eventsSet.has(raw)) oneSet.add(raw);
+    }
+    oneTime = [...oneSet].sort();
+  }
+
   return {
     value: {
       enabled: body.enabled,
       server,
       events,
       leads,
+      oneTime,
     },
   };
 }

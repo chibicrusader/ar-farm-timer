@@ -6,7 +6,7 @@
 // anything missed. See README.md for endpoints and deployment.
 
 import { sendWebPush, validateSubscriptionKeys } from './webpush.js';
-import { dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs } from './events.js';
+import { dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs, oneTimeTargetMs, parseStoredOneTime } from './events.js';
 
 const MAX_ALERTS_PER_SUB = 300;
 // Most ids one /schedule or /cancel request may touch (alerts + cancels).
@@ -586,50 +586,89 @@ async function testRoute(c) {
   return { pushStatus: status, pushMs };
 }
 
+
+function buildOneTimeMap(server, oneTime, leads, now, storedOne, recompute = false) {
+  const out = {};
+  for (const id of oneTime) {
+    if (!recompute && storedOne && Object.prototype.hasOwnProperty.call(storedOne, id) && storedOne[id] != null) {
+      out[id] = storedOne[id];
+    } else {
+      const target = oneTimeTargetMs(id, server, now, leads);
+      if (target != null) out[id] = target;
+    }
+  }
+  return out;
+}
+
+function resolvedOneTime(row, leads) {
+  const stored = parseStoredOneTime(row.one_time);
+  const out = {};
+  for (const [id, occ] of Object.entries(stored)) {
+    if (occ != null) out[id] = Number(occ);
+    else {
+      const target = oneTimeTargetMs(id, row.server, Number(row.updated_at) || 0, leads);
+      if (target != null) out[id] = target;
+    }
+  }
+  return out;
+}
+
 async function eventPrefsRoute(c) {
   const { env, now, body } = c;
   await writeLimit(c);
   const sub = await requireSub(env, body.subscriptionId);
   const parsed = validateEventPrefs(body);
   if (parsed.error) throw new HttpError(400, parsed.error);
-  const { enabled, server, events, leads } = parsed.value;
+  const { enabled, server, events, leads, oneTime } = parsed.value;
   const enabledInt = enabled ? 1 : 0;
   const eventsJson = JSON.stringify(events);
   const leadsJson = JSON.stringify(leads);
   const existing = await env.DB.prepare(
-    'SELECT enabled, server, events, leads FROM event_prefs WHERE sub_id = ?1',
+    'SELECT enabled, server, events, leads, one_time, updated_at FROM event_prefs WHERE sub_id = ?1',
   ).bind(sub.id).first();
+  const storedOne = existing ? parseStoredOneTime(existing.one_time) : {};
+  let storedIds = [];
+  if (existing) {
+    try {
+      const storedEvents = JSON.parse(existing.events);
+      storedIds = Object.keys(storedOne).filter((id) => storedEvents.includes(id)).sort();
+    } catch {}
+  }
+  const scheduleChanged = !existing || existing.server !== server || existing.leads !== leadsJson || Number(existing.enabled) !== enabledInt;
+  const oneTimeJson = JSON.stringify(buildOneTimeMap(server, oneTime, leads, now, storedOne, scheduleChanged));
   if (
     existing
     && Number(existing.enabled) === enabledInt
     && existing.server === server
     && existing.events === eventsJson
     && existing.leads === leadsJson
+    && JSON.stringify(storedIds) === JSON.stringify(oneTime)
   ) {
     if (enabled) {
       const earliest = nextEventAlertMs(server, events, leads, now);
       if (earliest != null) await rearm(env, c.ctx, earliest, EVENT_EARLY_MS);
     }
-    return { ok: true, enabled, server, events, leads, changed: false };
+    return { ok: true, enabled, server, events, leads, oneTime, changed: false };
   }
   await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO event_prefs (sub_id, enabled, server, events, leads, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+      `INSERT INTO event_prefs (sub_id, enabled, server, events, leads, one_time, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
        ON CONFLICT (sub_id) DO UPDATE SET
          enabled = excluded.enabled,
          server = excluded.server,
          events = excluded.events,
          leads = excluded.leads,
+         one_time = excluded.one_time,
          updated_at = excluded.updated_at`,
-    ).bind(sub.id, enabledInt, server, eventsJson, leadsJson, now),
+    ).bind(sub.id, enabledInt, server, eventsJson, leadsJson, oneTimeJson, now),
     ...touchStatements(env, sub, now, enabled),
   ]);
   if (enabled) {
     const earliest = nextEventAlertMs(server, events, leads, now);
     if (earliest != null) await rearm(env, c.ctx, earliest, EVENT_EARLY_MS);
   }
-  return { ok: true, enabled, server, events, leads, changed: true };
+  return { ok: true, enabled, server, events, leads, oneTime, changed: true };
 }
 
 async function unsubscribeRoute(c) {
@@ -771,11 +810,54 @@ export async function sendDue(env, now = Date.now(), via = 'cron') {
  * Deduplicates via `event_sent` (INSERT OR IGNORE) and tags notifications with
  * `evt:<eventId>` so farm timer alerts are never overwritten. Exported for tests.
  */
+
+async function disableCompletedOneTime(env, oneTimeBySub, now, sentRows) {
+  if (!oneTimeBySub || !oneTimeBySub.size) return;
+  const sentFinal = new Set(
+    (sentRows || []).map((r) => r.s + '|' + r.e + '|' + r.o + '|' + r.l),
+  );
+  for (const info of oneTimeBySub.values()) {
+    const { row, leads, targets } = info;
+    let eventIds = info.eventIds.slice();
+    const ids = Object.keys(targets);
+    if (!ids.length || !leads.length) continue;
+    const minLead = Math.min(...leads.map(Number));
+    const remove = new Set();
+    for (const id of ids) {
+      if (!eventIds.includes(id)) {
+        remove.add(id);
+        continue;
+      }
+      const target = targets[id];
+      const finalFire = target - minLead * 60_000;
+      const sentKey = row.sub_id + '|' + id + '|' + target + '|' + minLead;
+      let already = sentFinal.has(sentKey);
+      if (!already) {
+        const prev = await env.DB.prepare(
+          'SELECT 1 AS ok FROM event_sent WHERE sub_id = ?1 AND event_id = ?2 AND occurrence_utc = ?3 AND lead = ?4',
+        ).bind(row.sub_id, id, target, minLead).first();
+        already = !!prev;
+      }
+      if (already || now > finalFire + EVENT_WINDOW_MS) remove.add(id);
+    }
+    if (!remove.size) continue;
+    const nextEvents = eventIds.filter((id) => !remove.has(id));
+    const nextOne = {};
+    for (const id of ids) {
+      if (!remove.has(id) && nextEvents.includes(id)) nextOne[id] = targets[id];
+    }
+    const enabled = nextEvents.length ? 1 : 0;
+    await env.DB.prepare(
+      'UPDATE event_prefs SET events = ?1, one_time = ?2, enabled = ?3 WHERE sub_id = ?4',
+    ).bind(JSON.stringify(nextEvents), JSON.stringify(nextOne), enabled, row.sub_id).run();
+  }
+}
+
 export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget = SEND_LIMIT) {
   const stats = { due: 0, sent: 0, failed: 0, gone: 0 };
   if (budget <= 0) return stats;
   const { results: rows } = await env.DB.prepare(
-    `SELECT ep.sub_id, ep.server, ep.events, ep.leads, s.endpoint, s.p256dh, s.auth
+    `SELECT ep.sub_id, ep.server, ep.events, ep.leads, ep.one_time, ep.updated_at, s.endpoint, s.p256dh, s.auth
        FROM event_prefs ep
        JOIN subscriptions s ON s.id = ep.sub_id
       WHERE ep.enabled = 1`,
@@ -785,6 +867,7 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
   const windowStart = now - EVENT_WINDOW_MS;
   const windowEnd = now + EVENT_EARLY_MS;
   const candidates = [];
+  const oneTimeBySub = new Map();
   for (const row of rows) {
     let eventIds;
     let leads;
@@ -794,12 +877,22 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
     } catch {
       continue;
     }
+    row._eventIds = eventIds;
+    row._leads = leads;
+    const targets = resolvedOneTime(row, leads);
+    oneTimeBySub.set(row.sub_id, { row, eventIds, leads, targets });
     const due = dueEventAlerts(row.server, eventIds, leads, windowStart, windowEnd);
     for (const d of due) {
+      if (Object.prototype.hasOwnProperty.call(targets, d.event.id)) {
+        if (targets[d.event.id] !== d.occurrenceUtc) continue;
+      }
       candidates.push({ row, ...d });
     }
   }
-  if (!candidates.length) return stats;
+  if (!candidates.length) {
+    await disableCompletedOneTime(env, oneTimeBySub, now, []);
+    return stats;
+  }
 
   // Skip already-sent (sub_id, event_id, occurrence_utc, lead) tuples before making push subrequests.
   const { results: already } = await env.DB.prepare(
@@ -869,6 +962,7 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
     stmts.push(env.DB.prepare('DELETE FROM subscriptions WHERE id IN (SELECT value FROM json_each(?1))').bind(dead));
   }
   if (stmts.length) await env.DB.batch(stmts);
+  await disableCompletedOneTime(env, oneTimeBySub, now, sentRows);
   if (deliveries.length) {
     await env.DB.prepare(
       `INSERT INTO deliveries (sub_id, alert_id, fire_at, sent_at, status, push_ms, via)
@@ -899,7 +993,7 @@ async function nextEventFireAt(env, now) {
   let rows;
   try {
     ({ results: rows } = await env.DB.prepare(
-      `SELECT ep.server, ep.events, ep.leads FROM event_prefs ep JOIN subscriptions s ON s.id = ep.sub_id WHERE ep.enabled = 1`,
+      `SELECT ep.server, ep.events, ep.leads, ep.one_time, ep.updated_at FROM event_prefs ep JOIN subscriptions s ON s.id = ep.sub_id WHERE ep.enabled = 1`,
     ).all());
   } catch {
     return null; // event tables absent
@@ -915,7 +1009,19 @@ async function nextEventFireAt(env, now) {
     } catch {
       continue;
     }
-    const t = nextEventAlertMs(row.server, eventIds, leads, afterMs);
+    const targets = resolvedOneTime(row, leads);
+    const repeating = eventIds.filter((id) => !Object.prototype.hasOwnProperty.call(targets, id));
+    let t = nextEventAlertMs(row.server, repeating, leads, afterMs);
+    for (const id of eventIds) {
+      if (!Object.prototype.hasOwnProperty.call(targets, id)) continue;
+      const target = targets[id];
+      const minLead = Math.min(...leads.map(Number));
+      if (now > target - minLead * 60_000 + EVENT_WINDOW_MS) continue;
+      for (const lead of leads) {
+        const fireAt = target - Number(lead) * 60_000;
+        if (fireAt > afterMs && (t == null || fireAt < t)) t = fireAt;
+      }
+    }
     if (t != null && (best == null || t < best)) best = t;
   }
   return best;

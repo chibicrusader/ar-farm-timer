@@ -33,7 +33,11 @@ class _EventsScreenState extends State<EventsScreen> {
   void initState() {
     super.initState();
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      widget.eventAlerts.checkDueLocalAlerts();
       if (mounted) setState(() {});
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      widget.eventAlerts.checkDueLocalAlerts();
     });
   }
 
@@ -122,6 +126,8 @@ class _EventsScreenState extends State<EventsScreen> {
                           nowUtc: nowUtc,
                           nowLocal: nowLocal,
                           onToggle: ctrl.toggleDraftEvent,
+                          oneTimeIds: draft.oneTimeIds,
+                          onOneTime: ctrl.setDraftOneTime,
                         ),
                         const SizedBox(height: 14),
                       ],
@@ -463,6 +469,8 @@ class _CategorySection extends StatelessWidget {
     required this.nowUtc,
     required this.nowLocal,
     required this.onToggle,
+    required this.oneTimeIds,
+    required this.onOneTime,
   });
 
   final GameEventCategory category;
@@ -472,8 +480,11 @@ class _CategorySection extends StatelessWidget {
   final DateTime nowUtc;
   final DateTime nowLocal;
   final ValueChanged<String> onToggle;
+  final Set<String> oneTimeIds;
+  final void Function(String eventId, bool oneTime) onOneTime;
 
   IconData get _icon => switch (category) {
+    GameEventCategory.daily => Icons.wb_twilight,
     GameEventCategory.rifts => Icons.auto_awesome,
     GameEventCategory.seaPvp => Icons.sailing,
     GameEventCategory.bosses => Icons.shield_outlined,
@@ -516,6 +527,8 @@ class _CategorySection extends StatelessWidget {
             nowUtc: nowUtc,
             nowLocal: nowLocal,
             onToggle: () => onToggle(ev.id),
+            oneTime: oneTimeIds.contains(ev.id),
+            onOneTime: (v) => onOneTime(ev.id, v),
           ),
           const SizedBox(height: 8),
         ],
@@ -532,6 +545,8 @@ class _EventCard extends StatelessWidget {
     required this.nowUtc,
     required this.nowLocal,
     required this.onToggle,
+    required this.oneTime,
+    required this.onOneTime,
   });
 
   final GameEvent event;
@@ -540,6 +555,8 @@ class _EventCard extends StatelessWidget {
   final DateTime nowUtc;
   final DateTime nowLocal;
   final VoidCallback onToggle;
+  final bool oneTime;
+  final ValueChanged<bool> onOneTime;
 
   @override
   Widget build(BuildContext context) {
@@ -590,6 +607,14 @@ class _EventCard extends StatelessWidget {
                       style: const TextStyle(color: AppColors.textMuted, fontSize: 11.5),
                       overflow: TextOverflow.ellipsis,
                     ),
+                    if (selected) ...[
+                      const SizedBox(height: 6),
+                      _RepeatPill(
+                        eventId: event.id,
+                        oneTime: oneTime,
+                        onChanged: onOneTime,
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -623,6 +648,58 @@ class _EventCard extends StatelessWidget {
                 ],
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RepeatPill extends StatelessWidget {
+  const _RepeatPill({required this.eventId, required this.oneTime, required this.onChanged});
+
+  final String eventId;
+  final bool oneTime;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: Key('repeatPill_$eventId'),
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: AppColors.background.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: AppColors.borderGold),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _seg('Repeating', !oneTime, () => onChanged(false), Key('repeatMode_$eventId')),
+          _seg('One-time', oneTime, () => onChanged(true), Key('oneTimeMode_$eventId')),
+        ],
+      ),
+    );
+  }
+
+  Widget _seg(String label, bool active, VoidCallback onTap, Key key) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: active ? AppColors.gold.withValues(alpha: 0.28) : Colors.transparent,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? AppColors.goldBright : AppColors.textMuted,
+            fontSize: 11,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
           ),
         ),
       ),

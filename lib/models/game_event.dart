@@ -17,6 +17,7 @@ enum ArcheRageServer {
 }
 
 enum GameEventCategory {
+  daily('Daily'),
   rifts('Rifts'),
   seaPvp('Sea & PvP Events'),
   bosses('World Bosses');
@@ -101,14 +102,22 @@ class GameEvent {
 
 /// Immutable user preferences for In-Game Events & World Bosses alerts.
 /// Starts OFF with 0 events selected so existing farm-timer users are never interrupted.
+
 class EventAlertPrefs {
   EventAlertPrefs({
     this.enabled = false,
     this.server = ArcheRageServer.na,
     Set<String> eventIds = const {},
     Set<int> leadMinutes = const {defaultLeadMinutes},
+    Set<String> oneTimeIds = const {},
+    Map<String, int> oneTimeTargets = const {},
   }) : eventIds = Set.unmodifiable(eventIds.toList()..sort()),
-       leadMinutes = Set.unmodifiable(leadMinutes.toList()..sort());
+       leadMinutes = Set.unmodifiable(leadMinutes.toList()..sort()),
+       oneTimeIds = Set.unmodifiable(oneTimeIds.where(eventIds.contains).toList()..sort()),
+       oneTimeTargets = Map.unmodifiable({
+         for (final e in oneTimeTargets.entries)
+           if (eventIds.contains(e.key) && oneTimeIds.contains(e.key)) e.key: e.value,
+       });
 
   static const int defaultLeadMinutes = 15;
   static const List<int> validLeadOptions = [0, 5, 10, 15, 30, 60];
@@ -118,6 +127,12 @@ class EventAlertPrefs {
   final Set<String> eventIds;
   final Set<int> leadMinutes;
 
+  /// Event ids set to One-time. Anything not listed is Repeating.
+  final Set<String> oneTimeIds;
+
+  /// Occurrence UTC ms chosen when a One-time event was activated or saved.
+  final Map<String, int> oneTimeTargets;
+
   bool get canActivate => eventIds.isNotEmpty && leadMinutes.isNotEmpty;
 
   EventAlertPrefs copyWith({
@@ -125,25 +140,42 @@ class EventAlertPrefs {
     ArcheRageServer? server,
     Set<String>? eventIds,
     Set<int>? leadMinutes,
+    Set<String>? oneTimeIds,
+    Map<String, int>? oneTimeTargets,
   }) => EventAlertPrefs(
     enabled: enabled ?? this.enabled,
     server: server ?? this.server,
     eventIds: eventIds ?? this.eventIds,
     leadMinutes: leadMinutes ?? this.leadMinutes,
+    oneTimeIds: oneTimeIds ?? this.oneTimeIds,
+    oneTimeTargets: oneTimeTargets ?? this.oneTimeTargets,
   );
 
   bool sameSelectionsAs(EventAlertPrefs other) =>
-      server == other.server && setEquals(eventIds, other.eventIds) && setEquals(leadMinutes, other.leadMinutes);
+      server == other.server &&
+      setEquals(eventIds, other.eventIds) &&
+      setEquals(leadMinutes, other.leadMinutes) &&
+      setEquals(oneTimeIds, other.oneTimeIds);
 
   Map<String, dynamic> toJson() => {
     'enabled': enabled,
     'server': server.id,
     'events': eventIds.toList()..sort(),
     'leads': leadMinutes.toList()..sort(),
+    'oneTime': oneTimeIds.toList()..sort(),
+    'oneTimeTargets': {
+      for (final id in (oneTimeTargets.keys.toList()..sort())) id: oneTimeTargets[id],
+    },
   };
 
   /// Payload for POST /event-prefs (subscriptionId added by PushAlertService).
-  Map<String, dynamic> toServerPayload() => toJson();
+  Map<String, dynamic> toServerPayload() => {
+    'enabled': enabled,
+    'server': server.id,
+    'events': eventIds.toList()..sort(),
+    'leads': leadMinutes.toList()..sort(),
+    'oneTime': oneTimeIds.toList()..sort(),
+  };
 
   factory EventAlertPrefs.fromJson(Map<String, dynamic> json, Set<String> validEventIds) {
     final enabled = json['enabled'] == true;
@@ -163,11 +195,27 @@ class EventAlertPrefs {
       }
     }
     if (leads.isEmpty) leads.add(defaultLeadMinutes);
+    final oneTime = <String>{};
+    final rawOne = json['oneTime'];
+    if (rawOne is List) {
+      for (final e in rawOne) {
+        if (e is String && events.contains(e)) oneTime.add(e);
+      }
+    }
+    final targets = <String, int>{};
+    final rawTargets = json['oneTimeTargets'];
+    if (rawTargets is Map) {
+      rawTargets.forEach((k, v) {
+        if (k is String && oneTime.contains(k) && v is num) targets[k] = v.toInt();
+      });
+    }
     return EventAlertPrefs(
       enabled: enabled && events.isNotEmpty,
       server: server,
       eventIds: events,
       leadMinutes: leads,
+      oneTimeIds: oneTime,
+      oneTimeTargets: targets,
     );
   }
 
@@ -176,5 +224,11 @@ class EventAlertPrefs {
       other is EventAlertPrefs && enabled == other.enabled && sameSelectionsAs(other);
 
   @override
-  int get hashCode => Object.hash(enabled, server, Object.hashAll(eventIds), Object.hashAll(leadMinutes));
+  int get hashCode => Object.hash(
+    enabled,
+    server,
+    Object.hashAll(eventIds),
+    Object.hashAll(leadMinutes),
+    Object.hashAll(oneTimeIds),
+  );
 }

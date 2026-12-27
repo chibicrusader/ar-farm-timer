@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import nodeCrypto from 'node:crypto';
 import { getPlatformProxy } from 'wrangler';
 import worker, { sendDueEvents, pruneSubscriptions, AlertScheduler } from '../src/index.js';
-import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs } from '../src/events.js';
+import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs, oneTimeTargetMs } from '../src/events.js';
 
 const MOCK = 9924;
 let proxy;
@@ -116,10 +116,10 @@ async function subscribe(tag = 'u1') {
 }
 
 test('core list has the approved events including Golden Plains Battle', () => {
-  assert.equal(CORE_EVENTS.length, 11);
+  assert.equal(CORE_EVENTS.length, 12);
   assert.deepEqual(
     CORE_EVENTS.map((e) => e.id),
-    ['cr_ynystere', 'cr_auroria', 'gr', 'abyssal', 'lusca', 'golden_plains', 'kraken', 'black_dragon', 'leviathan', 'charybdis', 'red_dragon'],
+    ['daily_reset', 'cr_ynystere', 'cr_auroria', 'gr', 'abyssal', 'lusca', 'golden_plains', 'kraken', 'black_dragon', 'leviathan', 'charybdis', 'red_dragon'],
   );
 });
 
@@ -277,7 +277,7 @@ test('validateEventPrefs covers helper edge cases', () => {
   assert.ok(validateEventPrefs({ enabled: true, server: 'na', events: ['gr'], leads: [] }).error);
   assert.deepEqual(
     validateEventPrefs({ enabled: true, server: 'ru', events: ['gr', 'gr'], leads: [15, 15] }).value,
-    { enabled: true, server: 'ru', events: ['gr'], leads: [15] },
+    { enabled: true, server: 'ru', events: ['gr'], leads: [15], oneTime: [] },
   );
   // dueEventAlerts returns empty for empty inputs
   assert.deepEqual(dueEventAlerts('na', [], [15], 0, 1000), []);
@@ -615,4 +615,120 @@ test('sendDueEvents writes delivery timing rows', async () => {
   assert.ok(row.sent_at >= start);
   const sent = await proxy.env.DB.prepare('SELECT sent_at FROM event_sent WHERE sub_id = ?').bind(subId).first();
   assert.equal(sent.sent_at, row.sent_at);
+});
+
+test('Daily Reset is 00:00 server time for NA and EU (RU), including DST', () => {
+  const ev = CORE_EVENTS.find((e) => e.id === 'daily_reset');
+  assert.equal(ev.name, 'Daily Reset');
+  assert.equal(ev.category, 'daily');
+  assert.equal(serverWallToUtcMs('na', 2026, 12, 28, 0, 0), Date.UTC(2026, 11, 28, 5, 0)); // 00:00 EST
+  assert.equal(serverWallToUtcMs('ru', 2026, 12, 28, 0, 0), Date.UTC(2026, 11, 27, 21, 0)); // 00:00 MSK
+  assert.equal(serverWallToUtcMs('na', 2026, 7, 4, 0, 0), Date.UTC(2026, 6, 4, 4, 0)); // 00:00 EDT
+  assert.equal(serverWallToUtcMs('ru', 2026, 7, 4, 0, 0), Date.UTC(2026, 6, 3, 21, 0));
+  assert.deepEqual(
+    occurrencesInWindow('daily_reset', 'na', Date.UTC(2026, 11, 28, 0, 0), Date.UTC(2026, 11, 29, 0, 0)),
+    [Date.UTC(2026, 11, 28, 5, 0)],
+  );
+  assert.deepEqual(
+    occurrencesInWindow('daily_reset', 'ru', Date.UTC(2026, 11, 27, 12, 0), Date.UTC(2026, 11, 28, 12, 0)),
+    [Date.UTC(2026, 11, 27, 21, 0)],
+  );
+});
+
+test('POST /event-prefs accepts optional oneTime and defaults omitted oneTime to repeating', async () => {
+  const subId = await subscribe('onetime-validate');
+  let r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['daily_reset'], leads: [15, 0],
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.oneTime, []);
+  let row = await proxy.env.DB.prepare('SELECT one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.equal(row.one_time, '{}');
+
+  r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['daily_reset', 'kraken'], leads: [15, 0], oneTime: ['daily_reset'],
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.oneTime, ['daily_reset']);
+  row = await proxy.env.DB.prepare('SELECT one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  const stored = JSON.parse(row.one_time);
+  assert.equal(typeof stored.daily_reset, 'number');
+
+  r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['kraken'], leads: [15], oneTime: ['nope'],
+  });
+  assert.equal(r.status, 400);
+
+  // Older client omitting oneTime clears one-time back to repeating.
+  r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['daily_reset'], leads: [15],
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.oneTime, []);
+});
+
+test('one-time multi-lead fires earlier leads, then disables after the final lead', async () => {
+  const subId = await subscribe('onetime-fire');
+  const occ = Date.UTC(2026, 11, 28, 5, 0); // NA Daily Reset
+  const savedAt = occ - 2 * 3600_000;
+  assert.equal(oneTimeTargetMs('daily_reset', 'na', savedAt, [15, 5, 0]), occ);
+
+  // Save time is wall clock of the worker route, so write the target directly.
+  const r = await post('/event-prefs', {
+    subscriptionId: subId,
+    enabled: true,
+    server: 'na',
+    events: ['daily_reset', 'kraken'],
+    leads: [15, 5, 0],
+    oneTime: ['daily_reset'],
+  });
+  assert.equal(r.status, 200);
+  await proxy.env.DB.prepare('UPDATE event_prefs SET one_time = ? WHERE sub_id = ?')
+    .bind(JSON.stringify({ daily_reset: occ }), subId).run();
+
+  const early = await sendDueEvents(env, occ - 15 * 60_000, 'cron');
+  assert.equal(early.sent, 1);
+  let row = await proxy.env.DB.prepare('SELECT enabled, events, one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.equal(Number(row.enabled), 1);
+  assert.deepEqual(JSON.parse(row.events).sort(), ['daily_reset', 'kraken']);
+  assert.ok(JSON.parse(row.one_time).daily_reset === occ);
+
+  const mid = await sendDueEvents(env, occ - 5 * 60_000, 'cron');
+  assert.equal(mid.sent, 1);
+  row = await proxy.env.DB.prepare('SELECT enabled, events, one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.deepEqual(JSON.parse(row.events).sort(), ['daily_reset', 'kraken']);
+
+  const fin = await sendDueEvents(env, occ, 'cron');
+  assert.equal(fin.sent, 1);
+  row = await proxy.env.DB.prepare('SELECT enabled, events, one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.equal(Number(row.enabled), 1);
+  assert.deepEqual(JSON.parse(row.events), ['kraken']);
+  assert.deepEqual(JSON.parse(row.one_time), {});
+
+  const nextDay = await sendDueEvents(env, occ + 24 * 3600_000, 'cron');
+  assert.equal(nextDay.sent, 0);
+  row = await proxy.env.DB.prepare('SELECT events FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.deepEqual(JSON.parse(row.events), ['kraken']);
+});
+
+test('one-time last event sets enabled = 0 after its final lead', async () => {
+  const subId = await subscribe('onetime-last');
+  const occ = Date.UTC(2026, 11, 28, 5, 0);
+  const r = await post('/event-prefs', {
+    subscriptionId: subId,
+    enabled: true,
+    server: 'na',
+    events: ['daily_reset'],
+    leads: [0],
+    oneTime: ['daily_reset'],
+  });
+  assert.equal(r.status, 200);
+  await proxy.env.DB.prepare('UPDATE event_prefs SET one_time = ? WHERE sub_id = ?')
+    .bind(JSON.stringify({ daily_reset: occ }), subId).run();
+  const fin = await sendDueEvents(env, occ, 'cron');
+  assert.equal(fin.sent, 1);
+  const row = await proxy.env.DB.prepare('SELECT enabled, events, one_time FROM event_prefs WHERE sub_id = ?').bind(subId).first();
+  assert.equal(Number(row.enabled), 0);
+  assert.deepEqual(JSON.parse(row.events), []);
+  assert.deepEqual(JSON.parse(row.one_time), {});
 });

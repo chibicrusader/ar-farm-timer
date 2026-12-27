@@ -9,6 +9,18 @@ class EventSchedule {
 
   /// Approved core events, including Golden Plains Battle (Halcyona War).
   static const List<GameEvent> coreEvents = [
+    GameEvent(
+      id: 'daily_reset',
+      name: 'Daily Reset',
+      category: GameEventCategory.daily,
+      durationMinutes: 1,
+      naSlots: [
+        WeeklySlot(days: [1, 2, 3, 4, 5, 6, 7], hour: 0, minute: 0),
+      ],
+      ruSlots: [
+        WeeklySlot(days: [1, 2, 3, 4, 5, 6, 7], hour: 0, minute: 0),
+      ],
+    ),
     // Rifts (4-hour in-game clock)
     GameEvent(
       id: 'cr_ynystere',
@@ -223,6 +235,32 @@ class EventSchedule {
     final now = nowUtc.toUtc();
     final occs = occurrencesInWindow(event, server, now.add(const Duration(seconds: 1)), now.add(const Duration(days: 8)));
     return occs.first;
+  }
+
+
+  /// Occurrence a One-time alert should target when saved at [savedAtUtc].
+  /// The earliest occurrence whose final lead (smallest lead, closest to start)
+  /// is still at or after [savedAtUtc].
+  static DateTime? oneTimeTargetUtc(
+    GameEvent event,
+    ArcheRageServer server,
+    DateTime savedAtUtc,
+    Iterable<int> leads,
+  ) {
+    if (leads.isEmpty) return null;
+    final minLead = leads.reduce((a, b) => a < b ? a : b);
+    final saved = savedAtUtc.toUtc();
+    final occs = occurrencesInWindow(
+      event,
+      server,
+      saved.subtract(const Duration(days: 1)),
+      saved.add(const Duration(days: 8)),
+    );
+    for (final occ in occs) {
+      final finalFire = occ.subtract(Duration(minutes: minLead));
+      if (!finalFire.isBefore(saved)) return occ;
+    }
+    return null;
   }
 
   /// True if [event] is currently running at [nowUtc].

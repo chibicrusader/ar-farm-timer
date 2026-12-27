@@ -30,12 +30,13 @@ class FarmTimerApp extends StatefulWidget {
   State<FarmTimerApp> createState() => _FarmTimerAppState();
 }
 
-class _FarmTimerAppState extends State<FarmTimerApp> {
+class _FarmTimerAppState extends State<FarmTimerApp> with WidgetsBindingObserver {
   late final Future<List<FarmItem>> _items;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _items = widget.catalog.load();
     unawaited(widget.catalog.loadZones().then(widget.controller.farms.setZones));
     final info = widget.bridge.info;
@@ -66,7 +67,16 @@ class _FarmTimerAppState extends State<FarmTimerApp> {
   }
 
   @override
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      widget.eventAlerts?.checkDueLocalAlerts();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.dispose();
     widget.eventAlerts?.dispose();
     super.dispose();

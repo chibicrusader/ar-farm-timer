@@ -107,6 +107,7 @@ class EventAlertController extends ChangeNotifier {
       logDebug('EventAlertController load failed', e);
     }
     _loaded = true;
+    await expireCompletedOneTime();
     notifyListeners();
   }
 
@@ -135,8 +136,28 @@ class EventAlertController extends ChangeNotifier {
   void toggleDraftEvent(String eventId) {
     if (!EventSchedule.validIds.contains(eventId)) return;
     final next = Set<String>.from(_draft.eventIds);
-    if (!next.remove(eventId)) next.add(eventId);
-    _draft = _draft.copyWith(eventIds: next);
+    final one = Set<String>.from(_draft.oneTimeIds);
+    if (!next.remove(eventId)) {
+      next.add(eventId);
+    } else {
+      one.remove(eventId);
+    }
+    _draft = _draft.copyWith(eventIds: next, oneTimeIds: one);
+    _lastError = null;
+    notifyListeners();
+  }
+
+  /// Local-only Repeating / One-time choice. No network call.
+  void setDraftOneTime(String eventId, bool oneTime) {
+    if (!_draft.eventIds.contains(eventId)) return;
+    final one = Set<String>.from(_draft.oneTimeIds);
+    if (oneTime) {
+      one.add(eventId);
+    } else {
+      one.remove(eventId);
+    }
+    if (one.length == _draft.oneTimeIds.length && one.containsAll(_draft.oneTimeIds)) return;
+    _draft = _draft.copyWith(oneTimeIds: one);
     _lastError = null;
     notifyListeners();
   }
@@ -183,11 +204,70 @@ class EventAlertController extends ChangeNotifier {
     return _commit(next);
   }
 
+  EventAlertPrefs _withOneTimeTargets(EventAlertPrefs next) {
+    if (!next.enabled || next.oneTimeIds.isEmpty) {
+      return next.copyWith(oneTimeTargets: const {});
+    }
+    final now = _clock();
+    final targets = <String, int>{};
+    for (final id in next.oneTimeIds) {
+      final ev = EventSchedule.byId[id];
+      if (ev == null) continue;
+      final kept = _saved.oneTimeTargets[id];
+      final sameSchedule = _saved.enabled && _saved.server == next.server && _saved.leadMinutes.length == next.leadMinutes.length && _saved.leadMinutes.containsAll(next.leadMinutes);
+      if (kept != null && sameSchedule && _saved.oneTimeIds.contains(id)) {
+        targets[id] = kept;
+        continue;
+      }
+      final occ = EventSchedule.oneTimeTargetUtc(ev, next.server, now, next.leadMinutes);
+      if (occ != null) targets[id] = occ.millisecondsSinceEpoch;
+    }
+    return next.copyWith(oneTimeTargets: targets);
+  }
+
+  /// Disables One-time events whose target occurrence's final lead has passed.
+  /// Local only: the Worker applies the same rule in D1, so no polling request.
+  Future<bool> expireCompletedOneTime() async {
+    if (!_saved.enabled || _saved.oneTimeIds.isEmpty) return false;
+    final now = _clock().millisecondsSinceEpoch;
+    final minLead = _saved.leadMinutes.reduce((a, b) => a < b ? a : b);
+    final done = <String>{};
+    for (final id in _saved.oneTimeIds) {
+      final target = _saved.oneTimeTargets[id];
+      if (target == null) continue;
+      final finalFire = target - minLead * 60 * 1000;
+      if (now >= finalFire) done.add(id);
+    }
+    if (done.isEmpty) return false;
+    final before = _saved;
+    final nextEvents = Set<String>.from(_saved.eventIds)..removeAll(done);
+    final nextOne = Set<String>.from(_saved.oneTimeIds)..removeAll(done);
+    final nextTargets = Map<String, int>.from(_saved.oneTimeTargets)..removeWhere((k, _) => done.contains(k));
+    _saved = _saved.copyWith(
+      enabled: nextEvents.isNotEmpty && _saved.enabled,
+      eventIds: nextEvents,
+      oneTimeIds: nextOne,
+      oneTimeTargets: nextTargets,
+    );
+    final draftMatches = _draft.sameSelectionsAs(before) && _draft.enabled == before.enabled;
+    if (draftMatches) {
+      _draft = _saved;
+    } else {
+      final draftEvents = Set<String>.from(_draft.eventIds)..removeAll(done);
+      final draftOne = Set<String>.from(_draft.oneTimeIds)..removeAll(done);
+      _draft = _draft.copyWith(eventIds: draftEvents, oneTimeIds: draftOne);
+    }
+    await _persist(_saved);
+    notifyListeners();
+    return true;
+  }
+
   Future<EventCommitResult> _commit(EventAlertPrefs next) async {
     _busy = true;
     _lastError = null;
     notifyListeners();
     try {
+      next = _withOneTimeTargets(next);
       _saved = next;
       _draft = next;
       await _persist(next);
@@ -217,7 +297,10 @@ class EventAlertController extends ChangeNotifier {
   /// Evaluates whether any saved event alert is due right now for in-app notification.
   /// Purely local — makes zero network calls.
   void checkDueLocalAlerts() {
-    if (!_saved.enabled || _saved.eventIds.isEmpty || _saved.leadMinutes.isEmpty) return;
+    if (!_saved.enabled || _saved.eventIds.isEmpty || _saved.leadMinutes.isEmpty) {
+      unawaited(expireCompletedOneTime());
+      return;
+    }
     final now = _clock();
     final windowStart = now.subtract(const Duration(seconds: 45));
     final maxLead = _saved.leadMinutes.reduce((a, b) => a > b ? a : b);
@@ -229,7 +312,9 @@ class EventAlertController extends ChangeNotifier {
       final ev = EventSchedule.byId[id];
       if (ev == null) continue;
       final occs = EventSchedule.occurrencesInWindow(ev, _saved.server, occStart, occEnd);
+      final oneTarget = _saved.oneTimeIds.contains(id) ? _saved.oneTimeTargets[id] : null;
       for (final occ in occs) {
+        if (oneTarget != null && occ.millisecondsSinceEpoch != oneTarget) continue;
         for (final lead in _saved.leadMinutes) {
           final fireAt = occ.subtract(Duration(minutes: lead));
           if (!fireAt.isBefore(windowStart) && !fireAt.isAfter(now)) {
@@ -242,5 +327,6 @@ class EventAlertController extends ChangeNotifier {
       }
     }
     if (_firedKeys.length > 200) _firedKeys.clear();
+    unawaited(expireCompletedOneTime());
   }
 }

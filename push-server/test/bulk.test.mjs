@@ -589,7 +589,7 @@ test('migration 0001: adds last_seen, keeps every row, backfills to now (as acti
   await DB().prepare('INSERT INTO subscriptions VALUES (?, ?, ?, ?, ?)').bind('old', 'https://x/1', 'k', 'a', old).run();
   await DB().prepare('INSERT INTO subscriptions VALUES (?, ?, ?, ?, ?)').bind('new', 'https://x/2', 'k', 'a', Date.now()).run();
   const t0 = Date.now();
-  for (const st of migrationStatements()) await DB().prepare(st).run();
+  for (const st of sqlStatements(fs.readFileSync(new URL('../migrations/0001_subscription_last_seen.sql', import.meta.url), 'utf8'))) await DB().prepare(st).run();
   const rows = (await DB().prepare('SELECT * FROM subscriptions ORDER BY id').all()).results;
   assert.equal(rows.length, 2);
   for (const r of rows) {

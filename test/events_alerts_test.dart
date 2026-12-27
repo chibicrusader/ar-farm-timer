@@ -43,10 +43,11 @@ void main() {
 
   group('EventSchedule deterministic math (NA & EU (RU))', () {
     test('contains the approved core events including Golden Plains Battle', () {
-      expect(EventSchedule.coreEvents.length, 11);
+      expect(EventSchedule.coreEvents.length, 12);
       expect(
         EventSchedule.coreEvents.map((e) => e.id).toList(),
         [
+          'daily_reset',
           'cr_ynystere',
           'cr_auroria',
           'gr',
@@ -647,7 +648,7 @@ void main() {
       expect(find.byKey(const Key('unsavedEventsBanner')), findsNothing);
 
       // Pause / Turn Off (scroll back to top cleanly)
-      await tester.drag(find.byType(ListView), const Offset(0, 500));
+      await tester.drag(find.byType(ListView), const Offset(0, 2400));
       await tester.pump();
       await tester.tap(find.byKey(const Key('pauseEventsBtn')));
       await tester.pump(const Duration(milliseconds: 100));
@@ -693,6 +694,134 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.byKey(const Key('witherLead')), findsOneWidget);
       expect(find.textContaining('push.artimer.win'), findsNothing);
+    });
+  });
+
+  group('Daily Reset and one-time event alarms', () {
+    test('Daily Reset is 00:00 server time on NA and EU (RU), including DST', () {
+      final ev = EventSchedule.byId['daily_reset']!;
+      expect(ev.name, 'Daily Reset');
+      expect(ev.category, GameEventCategory.daily);
+      expect(ev.scheduleSummary(ArcheRageServer.na), 'Daily 00:00 (NA)');
+      expect(ev.scheduleSummary(ArcheRageServer.ru), 'Daily 00:00 (EU (RU))');
+
+      // Winter: NA 00:00 EST = 05:00 UTC. EU (RU) 00:00 MSK = 21:00 UTC previous day.
+      expect(
+        EventSchedule.serverWallToUtc(ArcheRageServer.na, 2026, 12, 28, 0, 0),
+        DateTime.utc(2026, 12, 28, 5),
+      );
+      expect(
+        EventSchedule.serverWallToUtc(ArcheRageServer.ru, 2026, 12, 28, 0, 0),
+        DateTime.utc(2026, 12, 27, 21),
+      );
+      // Summer: NA 00:00 EDT = 04:00 UTC. RU stays UTC+3.
+      expect(
+        EventSchedule.serverWallToUtc(ArcheRageServer.na, 2026, 7, 4, 0, 0),
+        DateTime.utc(2026, 7, 4, 4),
+      );
+      expect(
+        EventSchedule.serverWallToUtc(ArcheRageServer.ru, 2026, 7, 4, 0, 0),
+        DateTime.utc(2026, 7, 3, 21),
+      );
+
+      final naNext = EventSchedule.nextOccurrenceUtc(ev, ArcheRageServer.na, DateTime.utc(2026, 12, 27, 12));
+      expect(naNext, DateTime.utc(2026, 12, 28, 5));
+      final ruNext = EventSchedule.nextOccurrenceUtc(ev, ArcheRageServer.ru, DateTime.utc(2026, 12, 27, 12));
+      expect(ruNext, DateTime.utc(2026, 12, 27, 21));
+    });
+
+    test('one-time target is the next occurrence whose final lead has not passed', () {
+      final ev = EventSchedule.byId['daily_reset']!;
+      final occ = DateTime.utc(2026, 12, 28, 5); // NA 00:00 EST
+      // Saved before the 15m lead: target is that occurrence.
+      expect(
+        EventSchedule.oneTimeTargetUtc(ev, ArcheRageServer.na, occ.subtract(const Duration(hours: 2)), [15, 5, 0]),
+        occ,
+      );
+      // Saved exactly at the final lead (lead 0 = start): still this occurrence.
+      expect(
+        EventSchedule.oneTimeTargetUtc(ev, ArcheRageServer.na, occ, [15, 0]),
+        occ,
+      );
+      // Saved after the final lead: following day's reset.
+      expect(
+        EventSchedule.oneTimeTargetUtc(ev, ArcheRageServer.na, occ.add(const Duration(minutes: 1)), [15, 0]),
+        occ.add(const Duration(days: 1)),
+      );
+    });
+
+    test('one-time draft stays local and UI expires it after the final lead', () async {
+      var now = DateTime.utc(2026, 12, 27, 12);
+      final ctrl = EventAlertController(clock: () => now);
+      await ctrl.load();
+      ctrl.toggleDraftEvent('daily_reset');
+      ctrl.setDraftOneTime('daily_reset', true);
+      expect(ctrl.draft.oneTimeIds, {'daily_reset'});
+      expect(ctrl.saved.oneTimeIds, isEmpty);
+      expect(ctrl.isActive, isFalse);
+
+      await ctrl.activate();
+      expect(ctrl.saved.enabled, isTrue);
+      expect(ctrl.saved.oneTimeIds, {'daily_reset'});
+      final target = ctrl.saved.oneTimeTargets['daily_reset'];
+      expect(target, DateTime.utc(2026, 12, 28, 5).millisecondsSinceEpoch);
+
+      // Before the final lead (default lead 15 => 04:45 UTC), still selected.
+      now = DateTime.utc(2026, 12, 28, 4, 44);
+      await ctrl.expireCompletedOneTime();
+      expect(ctrl.saved.eventIds, {'daily_reset'});
+      expect(ctrl.isActive, isTrue);
+
+      // At the final lead, the one-time event disables itself and alerts turn off.
+      now = DateTime.utc(2026, 12, 28, 4, 45);
+      await ctrl.expireCompletedOneTime();
+      expect(ctrl.saved.eventIds, isEmpty);
+      expect(ctrl.saved.oneTimeIds, isEmpty);
+      expect(ctrl.isActive, isFalse);
+      expect(ctrl.draft.eventIds, isEmpty);
+      ctrl.dispose();
+    });
+
+    testWidgets('Repeating / One-time pill is a local draft until Activate', (tester) async {
+      tester.view.physicalSize = const Size(1280, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      final ctrl = EventAlertController(clock: () => DateTime.utc(2026, 12, 27, 12));
+      await ctrl.load();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(),
+          home: Scaffold(
+            body: EventsScreen(
+              eventAlerts: ctrl,
+              clock: () => DateTime.utc(2026, 12, 27, 12),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('DAILY'), findsOneWidget);
+      expect(find.text('Daily Reset'), findsOneWidget);
+      expect(find.byKey(const Key('repeatPill_daily_reset')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('eventCheck_daily_reset')));
+      await tester.pump();
+      expect(find.byKey(const Key('repeatPill_daily_reset')), findsOneWidget);
+      expect(find.text('Repeating'), findsWidgets);
+      expect(find.text('One-time'), findsWidgets);
+      expect(ctrl.draft.oneTimeIds, isEmpty);
+
+      await tester.tap(find.byKey(const Key('oneTimeMode_daily_reset')));
+      await tester.pump();
+      expect(ctrl.draft.oneTimeIds, {'daily_reset'});
+      expect(ctrl.saved.oneTimeIds, isEmpty);
+      expect(ctrl.saved.enabled, isFalse);
+
+      await tester.tap(find.byKey(const Key('activateEventsBtn')));
+      await tester.pump();
+      expect(ctrl.saved.oneTimeIds, {'daily_reset'});
+      expect(ctrl.isActive, isTrue);
+      ctrl.dispose();
     });
   });
 }
