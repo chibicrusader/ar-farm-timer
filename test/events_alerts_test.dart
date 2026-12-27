@@ -20,6 +20,8 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 
+import 'fakes.dart';
+
 class _TestBundle extends CachingAssetBundle {
   static const _json = '''[
    {"name":"Pine Tree","category":"tree","growTimeMinutes":1092,"harvestCycles":1,"climate":"Temperate","witherOrDeathMinutes":1440,"archerageConfirmed":true}
@@ -821,6 +823,125 @@ void main() {
       await tester.pump();
       expect(ctrl.saved.oneTimeIds, {'daily_reset'});
       expect(ctrl.isActive, isTrue);
+      ctrl.dispose();
+    });
+  });
+
+  group('Activate Event Alerts asks for push permission', () {
+    Future<PushAlertService> makePush(List<String> paths) async {
+      final client = MockClient((req) async {
+        paths.add(req.url.path);
+        if (req.url.path == '/vapid-public-key') {
+          return http.Response(jsonEncode({'publicKey': 'BKEY'}), 200);
+        }
+        if (req.url.path == '/subscribe') {
+          return http.Response(jsonEncode({'subscriptionId': 'b' * 48}), 200);
+        }
+        return http.Response(jsonEncode({'ok': true}), 200);
+      });
+      final push = PushAlertService(client: client, defaultServerUrl: 'https://push.test');
+      await push.init();
+      return push;
+    }
+
+    testWidgets('fresh install requests permission and sends exactly one event-prefs POST', (tester) async {
+      tester.view.physicalSize = const Size(1280, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      final paths = <String>[];
+      final push = await makePush(paths);
+      final bridge = FakeBridge(
+        info: const PwaInfo(isWeb: true, standalone: true, pushSupported: true, permission: 'default'),
+      );
+      final ctrl = EventAlertController(push: push);
+      push.eventPrefsProvider = () => ctrl.saved;
+      await ctrl.load();
+      await tester.pumpWidget(MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(body: EventsScreen(eventAlerts: ctrl, push: push, bridge: bridge)),
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Will ask for notification permission for closed-app alerts'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('eventCheck_daily_reset')));
+      await tester.pump();
+      ctrl.setDraftOneTime('daily_reset', true);
+      ctrl.toggleDraftLead(5);
+      ctrl.setDraftServer(ArcheRageServer.ru);
+      await tester.pump();
+      expect(paths.where((p) => p != '/vapid-public-key'), isEmpty);
+      expect(bridge.calls.where((c) => c.startsWith('enablePush')), isEmpty);
+
+      await tester.tap(find.byKey(const Key('activateEventsBtn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(bridge.calls.where((c) => c.startsWith('enablePush')), ['enablePush:BKEY']);
+      expect(push.active, isTrue);
+      expect(ctrl.isActive, isTrue);
+      expect(paths.where((p) => p == '/event-prefs').length, 1);
+      expect(paths.where((p) => p == '/subscribe').length, 1);
+      ctrl.dispose();
+    });
+
+    testWidgets('denied permission falls back to local alerts with a clear note', (tester) async {
+      tester.view.physicalSize = const Size(1280, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      final paths = <String>[];
+      final push = await makePush(paths);
+      final bridge = FakeBridge(
+        info: const PwaInfo(isWeb: true, standalone: true, pushSupported: true, permission: 'denied'),
+      );
+      final ctrl = EventAlertController(push: push);
+      push.eventPrefsProvider = () => ctrl.saved;
+      await ctrl.load();
+      await tester.pumpWidget(MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(body: EventsScreen(eventAlerts: ctrl, push: push, bridge: bridge)),
+      ));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('eventCheck_daily_reset')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('activateEventsBtn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(bridge.calls.where((c) => c.startsWith('enablePush')), isEmpty);
+      expect(paths.where((p) => p == '/event-prefs'), isEmpty);
+      expect(paths.where((p) => p == '/subscribe'), isEmpty);
+      expect(ctrl.isActive, isTrue);
+      expect(push.active, isFalse);
+      expect(find.text('Notifications are blocked in browser settings — using in-app alerts only'), findsOneWidget);
+      expect(find.text('Activating…'), findsNothing);
+      ctrl.dispose();
+    });
+
+    testWidgets('unsupported iOS Safari tab activates local alerts with Home Screen note', (tester) async {
+      tester.view.physicalSize = const Size(1280, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      final paths = <String>[];
+      final push = await makePush(paths);
+      final bridge = FakeBridge(
+        info: const PwaInfo(isWeb: true, ios: true, standalone: false, pushSupported: false, permission: 'unsupported'),
+      );
+      final ctrl = EventAlertController(push: push);
+      push.eventPrefsProvider = () => ctrl.saved;
+      await ctrl.load();
+      await tester.pumpWidget(MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(body: EventsScreen(eventAlerts: ctrl, push: push, bridge: bridge)),
+      ));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('eventCheck_daily_reset')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('activateEventsBtn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(bridge.calls.where((c) => c.startsWith('enablePush')), isEmpty);
+      expect(paths.where((p) => p == '/event-prefs' || p == '/subscribe'), isEmpty);
+      expect(ctrl.isActive, isTrue);
+      expect(find.text('Add to Home Screen for closed-app push alerts — using in-app alerts for now'), findsOneWidget);
       ctrl.dispose();
     });
   });

@@ -2,9 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../models/farm_timer.dart';
 import '../models/game_event.dart';
+import '../platform/pwa_bridge.dart';
 import '../services/event_alert_controller.dart';
 import '../services/event_schedule.dart';
+import '../services/push_service.dart';
 import '../theme/app_theme.dart';
 
 /// Optional, completely isolated In-Game Events & World Bosses tab.
@@ -15,10 +18,22 @@ import '../theme/app_theme.dart';
 /// - Only explicit Activate, Save Changes, or Pause / Turn Off commits and
 ///   (when Web Push is enabled) sends a single POST /event-prefs call.
 class EventsScreen extends StatefulWidget {
-  const EventsScreen({super.key, required this.eventAlerts, this.clock});
+  const EventsScreen({
+    super.key,
+    required this.eventAlerts,
+    this.clock,
+    this.push,
+    this.bridge = const NoPwaBridge(),
+    this.timers,
+  });
 
   final EventAlertController eventAlerts;
   final DateTime Function()? clock;
+  final PushAlertService? push;
+  final PwaBridge bridge;
+
+  /// Current farm timers, passed to the shared Web Push registration path.
+  final List<FarmTimer> Function()? timers;
 
   @override
   State<EventsScreen> createState() => _EventsScreenState();
@@ -26,12 +41,25 @@ class EventsScreen extends StatefulWidget {
 
 class _EventsScreenState extends State<EventsScreen> {
   Timer? _countdownTimer;
+  bool _activating = false;
+  String? _statusNote;
+
+  static const _enableTimeout = Duration(seconds: 45);
+  static const blockedNote =
+      'Notifications are blocked in browser settings — using in-app alerts only';
+  static const homeScreenNote =
+      'Add to Home Screen for closed-app push alerts — using in-app alerts for now';
+  static const unsupportedNote =
+      'This browser cannot receive closed-app push alerts — using in-app alerts only';
+  static const failedNote =
+      'Could not turn on closed-app push alerts — using in-app alerts only';
 
   DateTime get _nowUtc => (widget.clock ?? () => DateTime.now().toUtc())();
 
   @override
   void initState() {
     super.initState();
+    unawaited(_prefetchKey());
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       widget.eventAlerts.checkDueLocalAlerts();
       if (mounted) setState(() {});
@@ -47,8 +75,67 @@ class _EventsScreenState extends State<EventsScreen> {
     super.dispose();
   }
 
+  Future<void> _prefetchKey() async {
+    final push = widget.push;
+    if (push == null || !push.hasServer || push.cachedVapidKey != null) return;
+    try {
+      await push.fetchVapidKey();
+    } catch (_) {}
+  }
+
+  String _unsupportedNote() {
+    final info = widget.bridge.info;
+    if (info.ios && !info.standalone) return homeScreenNote;
+    return unsupportedNote;
+  }
+
+  /// Enables Web Push inside the Activate tap when it is supported and not on.
+  /// Returns a status note when the app should stay on local alerts.
+  Future<String?> _enablePushFromTap() async {
+    final push = widget.push;
+    final info = widget.bridge.info;
+    if (push == null || !push.hasServer) return null;
+    if (push.active) return null;
+    if (!info.pushSupported) return _unsupportedNote();
+    if (info.permission == 'denied') return blockedNote;
+    final key = push.cachedVapidKey;
+    if (key == null) {
+      unawaited(_prefetchKey());
+      return failedNote;
+    }
+    // Must start inside the tap, before any await, so iOS keeps the gesture.
+    final pending = widget.bridge.enablePush(key);
+    try {
+      final sub = await pending.timeout(_enableTimeout);
+      final timers = widget.timers?.call() ?? const <FarmTimer>[];
+      final ok = await push.register(sub, timers).timeout(_enableTimeout);
+      if (!ok || !push.active) return failedNote;
+      return null;
+    } on TimeoutException {
+      return failedNote;
+    } catch (e) {
+      final msg = e.toString().toLowerCase();
+      if (msg.contains('denied') || widget.bridge.info.permission == 'denied') return blockedNote;
+      if (msg.contains('not supported') || msg.contains('home screen')) return _unsupportedNote();
+      return failedNote;
+    }
+  }
+
   Future<void> _activate() async {
+    if (_activating || widget.eventAlerts.busy) return;
+    if (!widget.eventAlerts.canActivate) return;
+    setState(() {
+      _activating = true;
+      _statusNote = null;
+    });
+    final note = await _enablePushFromTap();
     final res = await widget.eventAlerts.activate();
+    if (mounted) {
+      setState(() {
+        _activating = false;
+        _statusNote = note;
+      });
+    }
     if (!mounted) return;
     final msg = res.error != null
         ? 'Saved locally (push sync failed: ${res.error})'
@@ -115,6 +202,10 @@ class _EventsScreenState extends State<EventsScreen> {
                         onActivate: _activate,
                         onSave: _saveChanges,
                         onPause: _pause,
+                        activating: _activating,
+                        statusNote: _statusNote,
+                        push: widget.push,
+                        bridge: widget.bridge,
                       ),
                       const SizedBox(height: 16),
                       for (final cat in GameEventCategory.values) ...[
@@ -282,12 +373,38 @@ class _ControlPanel extends StatelessWidget {
     required this.onActivate,
     required this.onSave,
     required this.onPause,
+    this.activating = false,
+    this.statusNote,
+    this.push,
+    this.bridge = const NoPwaBridge(),
   });
 
   final EventAlertController controller;
   final VoidCallback onActivate;
   final VoidCallback onSave;
   final VoidCallback onPause;
+  final bool activating;
+  final String? statusNote;
+  final PushAlertService? push;
+  final PwaBridge bridge;
+
+  String get _caption {
+    if (statusNote != null) return statusNote!;
+    if (controller.pushActive) {
+      return 'Web Push is on. Picking events stays local until you tap Activate or Save Changes.';
+    }
+    final info = bridge.info;
+    if (push != null && push!.hasServer && info.pushSupported && info.permission != 'denied') {
+      return 'Will ask for notification permission for closed-app alerts';
+    }
+    if (info.permission == 'denied') {
+      return _EventsScreenState.blockedNote;
+    }
+    if (info.ios && !info.standalone) {
+      return _EventsScreenState.homeScreenNote;
+    }
+    return 'Local alerts only. Closed-app push alerts are not available in this browser.';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -359,9 +476,11 @@ class _ControlPanel extends StatelessWidget {
               if (!controller.isActive) ...[
                 FilledButton.icon(
                   key: const Key('activateEventsBtn'),
-                  onPressed: controller.busy || !controller.canActivate ? null : onActivate,
-                  icon: const Icon(Icons.notifications_active_outlined, size: 18),
-                  label: const Text('Activate Event Alerts'),
+                  onPressed: activating || controller.busy || !controller.canActivate ? null : onActivate,
+                  icon: activating
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.notifications_active_outlined, size: 18),
+                  label: Text(activating ? 'Activating…' : 'Activate Event Alerts'),
                 ),
                 if (!controller.canActivate)
                   const Text(
@@ -387,9 +506,8 @@ class _ControlPanel extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            controller.pushActive
-                ? 'Web Push is on. Picking events stays local until you tap Activate or Save Changes.'
-                : 'Local alerts only (zero server calls). Enable Web Push in Settings → Alerts for closed-app alerts.',
+            _caption,
+            key: const Key('eventPushCaption'),
             style: const TextStyle(color: AppColors.textMuted, fontSize: 11.5),
           ),
         ],

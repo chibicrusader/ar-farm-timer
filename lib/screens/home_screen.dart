@@ -238,7 +238,7 @@ class _HomeScreenState extends State<HomeScreen> {
         onStarted: () => setState(() => _tab = 0),
         onStartQueued: _startQueued,
       ),
-      EventsScreen(eventAlerts: _eventAlerts),
+      EventsScreen(eventAlerts: _eventAlerts, push: widget.push, bridge: widget.bridge, timers: () => widget.controller.timers),
       SettingsScreen(controller: widget.controller, bridge: widget.bridge, push: widget.push),
     ];
     const destinations = [
