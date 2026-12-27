@@ -335,3 +335,26 @@ export function eventAlertBody(eventName, lead, serverLabel) {
   if (lead === 0) return `${eventName} is starting now (${serverLabel})`;
   return `${eventName} is about to start in ${lead} ${minuteWord(lead)} (${serverLabel})`;
 }
+
+/**
+ * Earliest event alert fireAt = occurrenceUtc - lead*60_000 strictly after [afterMs],
+ * across the selected events and leads. Searches 8 days ahead so weekly bosses
+ * are found. Returns null if none.
+ */
+export function nextEventAlertMs(server, eventIds, leads, afterMs) {
+  if (!Array.isArray(eventIds) || !Array.isArray(leads) || !eventIds.length || !leads.length) return null;
+  const maxLeadMs = Math.max(...leads.map(Number)) * 60_000;
+  const occEnd = afterMs + 8 * 24 * 3600 * 1000 + maxLeadMs;
+  let best = null;
+  for (const id of eventIds) {
+    if (!CORE_EVENTS_BY_ID.has(id)) continue;
+    const occs = occurrencesInWindow(id, server, afterMs, occEnd);
+    for (const occurrenceUtc of occs) {
+      for (const lead of leads) {
+        const fireAt = occurrenceUtc - Number(lead) * 60_000;
+        if (fireAt > afterMs && (best == null || fireAt < best)) best = fireAt;
+      }
+    }
+  }
+  return best;
+}

@@ -6,7 +6,7 @@
 // anything missed. See README.md for endpoints and deployment.
 
 import { sendWebPush, validateSubscriptionKeys } from './webpush.js';
-import { dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody } from './events.js';
+import { dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs } from './events.js';
 
 const MAX_ALERTS_PER_SUB = 300;
 // Most ids one /schedule or /cancel request may touch (alerts + cancels).
@@ -14,7 +14,7 @@ const MAX_ALERTS_PER_SUB = 300;
 const MAX_IDS_PER_REQUEST = 300;
 // Send this much before fire_at so the notification lands on time after
 // push-service latency (APNs/FCM typically 0.2-2 s).
-const EARLY_MS = 1000;
+const EARLY_MS = 2000;
 const LOG_RETENTION_MS = 7 * 24 * 3600 * 1000;
 const EVENT_SENT_RETENTION_MS = 2 * 24 * 3600 * 1000;
 const EVENT_WINDOW_MS = 3 * 60 * 1000;
@@ -605,6 +605,10 @@ async function eventPrefsRoute(c) {
     && existing.events === eventsJson
     && existing.leads === leadsJson
   ) {
+    if (enabled) {
+      const earliest = nextEventAlertMs(server, events, leads, now);
+      if (earliest != null) await rearm(env, c.ctx, earliest);
+    }
     return { ok: true, enabled, server, events, leads, changed: false };
   }
   await env.DB.batch([
@@ -620,6 +624,10 @@ async function eventPrefsRoute(c) {
     ).bind(sub.id, enabledInt, server, eventsJson, leadsJson, now),
     ...touchStatements(env, sub, now, enabled),
   ]);
+  if (enabled) {
+    const earliest = nextEventAlertMs(server, events, leads, now);
+    if (earliest != null) await rearm(env, c.ctx, earliest);
+  }
   return { ok: true, enabled, server, events, leads, changed: true };
 }
 
@@ -863,14 +871,50 @@ function hostOf(endpoint) {
   try { return new URL(endpoint).host; } catch { return '?'; }
 }
 
-/** Earliest pending fire_at (ms) or null. */
-async function nextFireAt(env) {
+/** Earliest pending farm-timer fire_at (ms) or null. */
+async function nextFarmFireAt(env) {
   // Alerts of a deleted subscription are never sent: ignore them here, or
   // the alarm would keep firing for an alert sendDue() can't pick up.
   const row = await env.DB.prepare(
     'SELECT MIN(a.fire_at) AS t FROM alerts a JOIN subscriptions s ON s.id = a.sub_id WHERE a.attempts < 5',
   ).first();
   return row && row.t != null ? Number(row.t) : null;
+}
+
+/** Earliest upcoming event alert fireAt (ms) strictly after now + EARLY_MS, or null. */
+async function nextEventFireAt(env, now) {
+  let rows;
+  try {
+    ({ results: rows } = await env.DB.prepare(
+      `SELECT ep.server, ep.events, ep.leads FROM event_prefs ep JOIN subscriptions s ON s.id = ep.sub_id WHERE ep.enabled = 1`,
+    ).all());
+  } catch {
+    return null; // event tables absent
+  }
+  let best = null;
+  const afterMs = now + EARLY_MS;
+  for (const row of rows || []) {
+    let eventIds;
+    let leads;
+    try {
+      eventIds = JSON.parse(row.events);
+      leads = JSON.parse(row.leads);
+    } catch {
+      continue;
+    }
+    const t = nextEventAlertMs(row.server, eventIds, leads, afterMs);
+    if (t != null && (best == null || t < best)) best = t;
+  }
+  return best;
+}
+
+/** Earliest pending farm or event fire_at (ms), or null. */
+async function nextFireAt(env, now = Date.now()) {
+  const farm = await nextFarmFireAt(env);
+  const event = await nextEventFireAt(env, now);
+  if (farm == null) return event;
+  if (event == null) return farm;
+  return Math.min(farm, event);
 }
 
 /**
@@ -922,8 +966,10 @@ export class AlertScheduler {
           const evStats = await sendDueEvents(this.env, now, via, remaining);
           stats.eventDue = evStats.due;
           stats.eventSent = evStats.sent;
+          stats.eventFailed = evStats.failed;
         }
-        await this.arm(stats.failed > 0 ? Date.now() + 30_000 : null);
+        const retry = stats.failed > 0 || (stats.eventFailed || 0) > 0;
+        await this.arm(retry ? Date.now() + 30_000 : null);
         await this.maintain();
         return stats;
       } finally {
@@ -960,7 +1006,7 @@ export class AlertScheduler {
     this.hint = null;
     const next = await nextFireAt(this.env);
     let at = next == null ? null : Math.max(next - EARLY_MS, Date.now());
-    if (retryAt != null && next != null && next - EARLY_MS <= Date.now()) at = retryAt;
+    if (retryAt != null) at = at == null ? retryAt : Math.min(at, retryAt);
     // An alert added while we queried D1 may be missing from [next]: never
     // set the alarm later than what /rearm asked for meanwhile.
     if (this.hint != null && (at == null || this.hint < at)) at = this.hint;

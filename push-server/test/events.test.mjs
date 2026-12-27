@@ -10,8 +10,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import nodeCrypto from 'node:crypto';
 import { getPlatformProxy } from 'wrangler';
-import worker, { sendDueEvents, pruneSubscriptions } from '../src/index.js';
-import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody } from '../src/events.js';
+import worker, { sendDueEvents, pruneSubscriptions, AlertScheduler } from '../src/index.js';
+import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody, nextEventAlertMs } from '../src/events.js';
 
 const MOCK = 9924;
 let proxy;
@@ -399,4 +399,168 @@ test('event alert copy states the configured minutes, and lead 0 stays live now'
   assert.equal(eventAlertBody('Kraken', 0, 'NA'), 'Kraken is starting now (NA)');
   assert.equal(eventAlertBody('Golden Plains Battle (Halcyona War)', 60, 'EU (RU)'), 'Golden Plains Battle (Halcyona War) is about to start in 60 minutes (EU (RU))');
   assert.equal(eventAlertTitle('Kraken', 60).includes('1h'), false);
+});
+
+function schedulerHarness(extraEnv = {}) {
+  let alarm = null;
+  const storage = {
+    getAlarm: async () => alarm,
+    setAlarm: async (t) => { alarm = t; },
+    deleteAlarm: async () => { alarm = null; },
+    get: async () => undefined,
+    put: async () => {},
+  };
+  const sched = new AlertScheduler({ storage }, { ...env, ...extraEnv });
+  return { sched, getAlarm: () => alarm };
+}
+
+function schedulerBinding(calls) {
+  return {
+    idFromName: () => 'global',
+    get: () => ({
+      fetch: async (url) => {
+        calls.push(String(url));
+        return new Response('ok');
+      },
+    }),
+  };
+}
+
+test('nextEventAlertMs finds IG 4h, weekly, multi-lead, and DST-boundary alerts', () => {
+  // NA Crimson Rift Ynystere anchors at 00:20 server time, every 4h.
+  const after = Date.UTC(2026, 11, 26, 0, 0, 0);
+  const ig = nextEventAlertMs('na', ['cr_ynystere'], [0], after);
+  assert.ok(ig > after);
+  const occs = occurrencesInWindow('cr_ynystere', 'na', after, after + 8 * 86400000);
+  assert.equal(ig, occs.find((t) => t > after));
+
+  // Lead 15 fires 15 minutes before the occurrence.
+  const lead15 = nextEventAlertMs('na', ['cr_ynystere'], [15], after);
+  assert.equal(lead15, ig - 15 * 60000);
+
+  // Multi-lead picks the earliest future fireAt.
+  const multi = nextEventAlertMs('na', ['cr_ynystere'], [0, 15, 60], after);
+  const candidates = [];
+  for (const occ of occs) {
+    for (const lead of [0, 15, 60]) {
+      const fireAt = occ - lead * 60000;
+      if (fireAt > after) candidates.push(fireAt);
+    }
+  }
+  assert.equal(multi, Math.min(...candidates));
+
+  // Strictly greater: a fireAt equal to afterMs is skipped.
+  const exact = nextEventAlertMs('na', ['cr_ynystere'], [0], ig);
+  assert.ok(exact > ig);
+
+  // Weekly Kraken NA: next after a known Saturday start.
+  const krakenStart = Date.UTC(2026, 11, 26, 23, 30);
+  const weekly = nextEventAlertMs('na', ['kraken'], [60], krakenStart - 60 * 60000 - 1);
+  assert.equal(weekly, krakenStart - 60 * 60000);
+  const nextWeek = nextEventAlertMs('na', ['kraken'], [0], krakenStart);
+  assert.ok(nextWeek > krakenStart);
+  assert.ok(nextWeek - krakenStart <= 8 * 86400000);
+
+  // DST spring forward 2027-03-14: next NA rift after 2027-03-13 12:00 UTC stays on the server clock.
+  const beforeDst = Date.UTC(2027, 2, 13, 12, 0);
+  const dstNext = nextEventAlertMs('na', ['gr'], [0], beforeDst);
+  assert.ok(dstNext > beforeDst);
+  const dstOccs = occurrencesInWindow('gr', 'na', beforeDst, beforeDst + 8 * 86400000);
+  assert.equal(dstNext, dstOccs.find((t) => t > beforeDst));
+
+  assert.equal(nextEventAlertMs('na', [], [15], after), null);
+  assert.equal(nextEventAlertMs('na', ['kraken'], [], after), null);
+});
+
+test('scheduler arms eventFireAt - 2000 with no farm timers and advances after firing', async () => {
+  const subId = await subscribe('alarm-event');
+  const r = await post('/event-prefs', {
+    subscriptionId: subId,
+    enabled: true,
+    server: 'na',
+    events: ['kraken'],
+    leads: [15],
+  });
+  assert.equal(r.status, 200);
+
+  const { sched, getAlarm } = schedulerHarness();
+  const before = Date.now();
+  await sched.arm();
+  const fireAt = nextEventAlertMs('na', ['kraken'], [15], before + 2000);
+  assert.ok(fireAt != null);
+  assert.equal(getAlarm(), fireAt - 2000);
+
+  const realNow = Date.now;
+  try {
+    Date.now = () => fireAt;
+    const stats = await sched.run('alarm');
+    assert.equal(stats.eventSent, 1);
+    const next = nextEventAlertMs('na', ['kraken'], [15], fireAt + 2000);
+    assert.ok(next > fireAt);
+    assert.equal(getAlarm(), next - 2000);
+    assert.notEqual(getAlarm(), fireAt - 2000);
+    // A second arm at the same instant must not fall back onto the sent alert.
+    await sched.arm();
+    assert.equal(getAlarm(), next - 2000);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('POST /event-prefs rearms the scheduler with the earliest upcoming event fireAt', async () => {
+  const subId = await subscribe('rearm-event');
+  const calls = [];
+  const prev = env.SCHEDULER;
+  env.SCHEDULER = schedulerBinding(calls);
+  try {
+    const before = Date.now();
+    const r = await post('/event-prefs', {
+      subscriptionId: subId,
+      enabled: true,
+      server: 'na',
+      events: ['kraken', 'cr_ynystere'],
+      leads: [5, 15],
+    });
+    assert.equal(r.status, 200);
+    const earliest = nextEventAlertMs('na', ['kraken', 'cr_ynystere'], [5, 15], before);
+    assert.equal(calls.length, 1);
+    const url = new URL(calls[0]);
+    assert.equal(url.pathname, '/rearm');
+    assert.equal(Number(url.searchParams.get('earliest')), earliest);
+  } finally {
+    if (prev === undefined) delete env.SCHEDULER;
+    else env.SCHEDULER = prev;
+  }
+});
+
+test('failed event send arms a 30s retry even with no farm timers', async () => {
+  const subId = await subscribe('fail-event');
+  await proxy.env.DB.prepare('UPDATE subscriptions SET endpoint = ? WHERE id = ?')
+    .bind('http://127.0.0.1:9/fail', subId).run();
+  const r = await post('/event-prefs', {
+    subscriptionId: subId,
+    enabled: true,
+    server: 'na',
+    events: ['kraken'],
+    leads: [0],
+  });
+  assert.equal(r.status, 200);
+
+  const start = nextEventAlertMs('na', ['kraken'], [0], Date.now());
+  assert.ok(start != null);
+  const { sched, getAlarm } = schedulerHarness();
+  const realNow = Date.now;
+  try {
+    Date.now = () => start;
+    const t0 = Date.now();
+    const stats = await sched.run('alarm');
+    assert.equal(stats.eventFailed, 1);
+    const alarm = getAlarm();
+    assert.ok(alarm != null);
+    assert.ok(Math.abs(alarm - (t0 + 30000)) < 2000, 'retry alarm ' + alarm + ' vs ' + (t0 + 30000));
+    const next = nextEventAlertMs('na', ['kraken'], [0], start + 2000);
+    if (next != null) assert.ok(alarm < next - 2000);
+  } finally {
+    Date.now = realNow;
+  }
 });

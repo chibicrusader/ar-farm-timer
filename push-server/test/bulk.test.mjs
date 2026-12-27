@@ -259,14 +259,14 @@ test('scheduler armEarlier only moves the alarm earlier, without D1', async () =
   const s = new AlertScheduler({ storage }, { DB: noDb });
   const t = Date.now() + 3600_000;
   await s.armEarlier(t);
-  assert.equal(alarm, t - 1000);
+  assert.equal(alarm, t - 2000);
   await s.armEarlier(t + 60_000); // later: unchanged
-  assert.equal(alarm, t - 1000);
+  assert.equal(alarm, t - 2000);
   await s.armEarlier(t - 60_000); // earlier: moved
-  assert.equal(alarm, t - 61_000);
+  assert.equal(alarm, t - 62_000);
   const r = await s.fetch(new Request(`https://scheduler/rearm?earliest=${t - 120_000}`, { method: 'POST' }));
   assert.equal(r.status, 200);
-  assert.equal(alarm, t - 121_000);
+  assert.equal(alarm, t - 122_000);
 });
 
 // ---- Security hardening ---------------------------------------------------
@@ -560,10 +560,10 @@ test('scheduler: a /rearm that arrives while arm() queries D1 is not overwritten
   const armed = s.arm();
   const t = Date.now() + 600_000;
   await s.armEarlier(t); // the Worker inserted an alert and asked for t
-  assert.equal(alarm, t - 1000);
+  assert.equal(alarm, t - 2000);
   release();
   await armed;
-  assert.equal(alarm, t - 1000, 'alarm kept for the new alert');
+  assert.equal(alarm, t - 2000, 'alarm kept for the new alert');
 });
 
 // ---- Idle-subscription expiry ---------------------------------------------
