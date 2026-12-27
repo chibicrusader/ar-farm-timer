@@ -31,8 +31,8 @@ class EventSchedule {
       name: 'Grimghast Rift',
       category: GameEventCategory.rifts,
       durationMinutes: 60,
-      naIgAnchor: Ig4hAnchor(anchorHour: 2, anchorMinute: 21),
-      ruIgAnchor: Ig4hAnchor(anchorHour: 2, anchorMinute: 21),
+      naIgAnchor: Ig4hAnchor(anchorHour: 2, anchorMinute: 20),
+      ruIgAnchor: Ig4hAnchor(anchorHour: 2, anchorMinute: 20),
     ),
 
     // Sea & PvP Events

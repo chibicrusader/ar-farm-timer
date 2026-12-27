@@ -15,6 +15,7 @@ const MAX_IDS_PER_REQUEST = 300;
 // Send this much before fire_at so the notification lands on time after
 // push-service latency (APNs/FCM typically 0.2-2 s).
 const EARLY_MS = 2000;
+const EVENT_EARLY_MS = 15_000;
 const LOG_RETENTION_MS = 7 * 24 * 3600 * 1000;
 const EVENT_SENT_RETENTION_MS = 2 * 24 * 3600 * 1000;
 const EVENT_WINDOW_MS = 3 * 60 * 1000;
@@ -434,10 +435,10 @@ async function pushTo(sub, alert, env) {
  * alarm earlier when needed, without a D1 query. Without it the DO looks up
  * the next alert itself (after /sync).
  */
-function rearm(env, ctx, earliest) {
+function rearm(env, ctx, earliest, earlyMs = EARLY_MS) {
   if (!env.SCHEDULER) return; // tests / old deployments: cron-only
   const stub = env.SCHEDULER.get(env.SCHEDULER.idFromName('global'));
-  const q = earliest == null ? '' : `?earliest=${earliest}`;
+  const q = earliest == null ? '' : `?earliest=${earliest}&early=${earlyMs}`;
   const p = stub.fetch(`https://scheduler/rearm${q}`, { method: 'POST' }).catch((e) => console.error('rearm failed', e));
   if (ctx) ctx.waitUntil(p);
   return p;
@@ -607,7 +608,7 @@ async function eventPrefsRoute(c) {
   ) {
     if (enabled) {
       const earliest = nextEventAlertMs(server, events, leads, now);
-      if (earliest != null) await rearm(env, c.ctx, earliest);
+      if (earliest != null) await rearm(env, c.ctx, earliest, EVENT_EARLY_MS);
     }
     return { ok: true, enabled, server, events, leads, changed: false };
   }
@@ -626,7 +627,7 @@ async function eventPrefsRoute(c) {
   ]);
   if (enabled) {
     const earliest = nextEventAlertMs(server, events, leads, now);
-    if (earliest != null) await rearm(env, c.ctx, earliest);
+    if (earliest != null) await rearm(env, c.ctx, earliest, EVENT_EARLY_MS);
   }
   return { ok: true, enabled, server, events, leads, changed: true };
 }
@@ -782,7 +783,7 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
   if (!rows || !rows.length) return stats;
 
   const windowStart = now - EVENT_WINDOW_MS;
-  const windowEnd = now + EARLY_MS;
+  const windowEnd = now + EVENT_EARLY_MS;
   const candidates = [];
   for (const row of rows) {
     let eventIds;
@@ -820,6 +821,7 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
   if (!toSend.length) return stats;
 
   const sentRows = [];
+  const deliveries = [];
   const deadSubs = new Set();
   for (const c of toSend) {
     const sub = { endpoint: c.row.endpoint, p256dh: c.row.p256dh, auth: c.row.auth };
@@ -831,14 +833,18 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
       url: env.APP_URL,
     };
     let status = 0;
+    const p0 = Date.now();
     try {
       status = await pushTo(sub, alert, env);
     } catch {
       status = 0;
     }
+    const sentAt = Date.now();
+    const pushMs = sentAt - p0;
+    deliveries.push({ s: c.row.sub_id, a: `evt:${c.event.id}:${c.lead}`, f: c.fireAt, t: sentAt, st: status, p: pushMs });
     if (status >= 200 && status < 300) {
       stats.sent++;
-      sentRows.push({ s: c.row.sub_id, e: c.event.id, o: c.occurrenceUtc, l: c.lead, t: now });
+      sentRows.push({ s: c.row.sub_id, e: c.event.id, o: c.occurrenceUtc, l: c.lead, t: sentAt });
     } else if (status === 404 || status === 410) {
       stats.gone++;
       deadSubs.add(c.row.sub_id);
@@ -863,6 +869,13 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
     stmts.push(env.DB.prepare('DELETE FROM subscriptions WHERE id IN (SELECT value FROM json_each(?1))').bind(dead));
   }
   if (stmts.length) await env.DB.batch(stmts);
+  if (deliveries.length) {
+    await env.DB.prepare(
+      `INSERT INTO deliveries (sub_id, alert_id, fire_at, sent_at, status, push_ms, via)
+       SELECT json_extract(value, '$.s'), json_extract(value, '$.a'), json_extract(value, '$.f'),
+         json_extract(value, '$.t'), json_extract(value, '$.st'), json_extract(value, '$.p'), ?2 FROM json_each(?1)`,
+    ).bind(JSON.stringify(deliveries), via).run().catch(() => {});
+  }
   if (stats.sent || stats.failed || stats.gone) console.log('event-sent', JSON.stringify({ via, ...stats }));
   return stats;
 }
@@ -892,7 +905,7 @@ async function nextEventFireAt(env, now) {
     return null; // event tables absent
   }
   let best = null;
-  const afterMs = now + EARLY_MS;
+  const afterMs = now + EVENT_EARLY_MS;
   for (const row of rows || []) {
     let eventIds;
     let leads;
@@ -908,13 +921,17 @@ async function nextEventFireAt(env, now) {
   return best;
 }
 
-/** Earliest pending farm or event fire_at (ms), or null. */
-async function nextFireAt(env, now = Date.now()) {
+/** Earliest alarm wake time (ms): farm fire minus 2s, event fire minus 15s, or null. */
+async function nextAlarmAt(env, now = Date.now()) {
   const farm = await nextFarmFireAt(env);
   const event = await nextEventFireAt(env, now);
-  if (farm == null) return event;
-  if (event == null) return farm;
-  return Math.min(farm, event);
+  let at = null;
+  if (farm != null) at = farm - EARLY_MS;
+  if (event != null) {
+    const eventAt = event - EVENT_EARLY_MS;
+    at = at == null ? eventAt : Math.min(at, eventAt);
+  }
+  return at;
 }
 
 /**
@@ -938,8 +955,12 @@ export class AlertScheduler {
     const path = new URL(request.url).pathname;
     if (isPaused(this.env)) { await this.state.storage.deleteAlarm(); return Response.json({ paused: true }); }
     if (path === '/rearm') {
-      const hint = Number(new URL(request.url).searchParams.get('earliest'));
-      await (Number.isFinite(hint) && hint > 0 ? this.armEarlier(hint) : this.arm());
+      const params = new URL(request.url).searchParams;
+      const hint = Number(params.get('earliest'));
+      const earlyRaw = params.get('early');
+      const early = earlyRaw == null ? NaN : Number(earlyRaw);
+      const earlyMs = Number.isFinite(early) && early >= 0 ? early : EARLY_MS;
+      await (Number.isFinite(hint) && hint > 0 ? this.armEarlier(hint, earlyMs) : this.arm());
       return new Response('ok');
     }
     if (path === '/tick') {
@@ -995,8 +1016,8 @@ export class AlertScheduler {
    * alarm always points at (or before) the earliest pending alert, so no
    * D1 query is needed here.
    */
-  async armEarlier(fireAt) {
-    const at = Math.max(fireAt - EARLY_MS, Date.now());
+  async armEarlier(fireAt, earlyMs = EARLY_MS) {
+    const at = Math.max(fireAt - earlyMs, Date.now());
     if (this.hint == null || at < this.hint) this.hint = at;
     const current = await this.state.storage.getAlarm();
     if (current == null || at < current) await this.state.storage.setAlarm(at);
@@ -1004,8 +1025,8 @@ export class AlertScheduler {
 
   async arm(retryAt = null) {
     this.hint = null;
-    const next = await nextFireAt(this.env);
-    let at = next == null ? null : Math.max(next - EARLY_MS, Date.now());
+    const next = await nextAlarmAt(this.env);
+    let at = next == null ? null : Math.max(next, Date.now());
     if (retryAt != null) at = at == null ? retryAt : Math.min(at, retryAt);
     // An alert added while we queried D1 may be missing from [next]: never
     // set the alarm later than what /rearm asked for meanwhile.

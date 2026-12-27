@@ -40,8 +40,8 @@ export const CORE_EVENTS = Object.freeze([
     categoryLabel: 'Rift',
     durationMin: 60,
     kind: 'ig4h',
-    na: Object.freeze({ anchorHour: 2, anchorMinute: 21 }),
-    ru: Object.freeze({ anchorHour: 2, anchorMinute: 21 }),
+    na: Object.freeze({ anchorHour: 2, anchorMinute: 20 }),
+    ru: Object.freeze({ anchorHour: 2, anchorMinute: 20 }),
   }),
 
   // Sea & PvP Events

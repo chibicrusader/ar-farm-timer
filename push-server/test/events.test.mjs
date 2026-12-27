@@ -472,7 +472,7 @@ test('nextEventAlertMs finds IG 4h, weekly, multi-lead, and DST-boundary alerts'
   assert.equal(nextEventAlertMs('na', ['kraken'], [], after), null);
 });
 
-test('scheduler arms eventFireAt - 2000 with no farm timers and advances after firing', async () => {
+test('scheduler arms eventFireAt - 15000 with no farm timers and advances after firing', async () => {
   const subId = await subscribe('alarm-event');
   const r = await post('/event-prefs', {
     subscriptionId: subId,
@@ -486,22 +486,22 @@ test('scheduler arms eventFireAt - 2000 with no farm timers and advances after f
   const { sched, getAlarm } = schedulerHarness();
   const before = Date.now();
   await sched.arm();
-  const fireAt = nextEventAlertMs('na', ['kraken'], [15], before + 2000);
+  const fireAt = nextEventAlertMs('na', ['kraken'], [15], before + 15000);
   assert.ok(fireAt != null);
-  assert.equal(getAlarm(), fireAt - 2000);
+  assert.equal(getAlarm(), fireAt - 15000);
 
   const realNow = Date.now;
   try {
     Date.now = () => fireAt;
     const stats = await sched.run('alarm');
     assert.equal(stats.eventSent, 1);
-    const next = nextEventAlertMs('na', ['kraken'], [15], fireAt + 2000);
+    const next = nextEventAlertMs('na', ['kraken'], [15], fireAt + 15000);
     assert.ok(next > fireAt);
-    assert.equal(getAlarm(), next - 2000);
-    assert.notEqual(getAlarm(), fireAt - 2000);
+    assert.equal(getAlarm(), next - 15000);
+    assert.notEqual(getAlarm(), fireAt - 15000);
     // A second arm at the same instant must not fall back onto the sent alert.
     await sched.arm();
-    assert.equal(getAlarm(), next - 2000);
+    assert.equal(getAlarm(), next - 15000);
   } finally {
     Date.now = realNow;
   }
@@ -527,6 +527,7 @@ test('POST /event-prefs rearms the scheduler with the earliest upcoming event fi
     const url = new URL(calls[0]);
     assert.equal(url.pathname, '/rearm');
     assert.equal(Number(url.searchParams.get('earliest')), earliest);
+    assert.equal(Number(url.searchParams.get('early')), 15000);
   } finally {
     if (prev === undefined) delete env.SCHEDULER;
     else env.SCHEDULER = prev;
@@ -558,9 +559,60 @@ test('failed event send arms a 30s retry even with no farm timers', async () => 
     const alarm = getAlarm();
     assert.ok(alarm != null);
     assert.ok(Math.abs(alarm - (t0 + 30000)) < 2000, 'retry alarm ' + alarm + ' vs ' + (t0 + 30000));
-    const next = nextEventAlertMs('na', ['kraken'], [0], start + 2000);
-    if (next != null) assert.ok(alarm < next - 2000);
+    const next = nextEventAlertMs('na', ['kraken'], [0], start + 15000);
+    if (next != null) assert.ok(alarm < next - 15000);
   } finally {
     Date.now = realNow;
   }
+});
+
+test('Grimghast Rift starts at :20 on NA and EU (RU)', () => {
+  assert.equal(CORE_EVENTS.find((e) => e.id === 'gr').na.anchorMinute, 20);
+  assert.equal(CORE_EVENTS.find((e) => e.id === 'gr').ru.anchorMinute, 20);
+  const na = occurrencesInWindow('gr', 'na', Date.UTC(2026, 11, 26, 8, 0), Date.UTC(2026, 11, 26, 12, 0));
+  assert.ok(na.includes(Date.UTC(2026, 11, 26, 11, 20)));
+  assert.equal(na.includes(Date.UTC(2026, 11, 26, 11, 21)), false);
+});
+
+test('farm timers still wake 2s early while event alerts wake 15s early', async () => {
+  const subId = await subscribe('farm-vs-event');
+  const farmAt = Date.now() + 3600_000;
+  await proxy.env.DB.prepare('INSERT INTO alerts (sub_id, id, fire_at, title) VALUES (?, ?, ?, ?)')
+    .bind(subId, 'farm1', farmAt, 'farm').run();
+  const { sched, getAlarm } = schedulerHarness();
+  await sched.arm();
+  assert.equal(getAlarm(), farmAt - 2000);
+
+  await proxy.env.DB.prepare('DELETE FROM alerts').run();
+  const r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['kraken'], leads: [15],
+  });
+  assert.equal(r.status, 200);
+  const before = Date.now();
+  await sched.arm();
+  const fireAt = nextEventAlertMs('na', ['kraken'], [15], before + 15000);
+  assert.equal(getAlarm(), fireAt - 15000);
+});
+
+test('sendDueEvents writes delivery timing rows', async () => {
+  await proxy.env.DB.prepare('DELETE FROM deliveries').run();
+  const subId = await subscribe('delivery-event');
+  const r = await post('/event-prefs', {
+    subscriptionId: subId, enabled: true, server: 'na', events: ['kraken'], leads: [0],
+  });
+  assert.equal(r.status, 200);
+  const start = Date.UTC(2026, 11, 26, 23, 30, 0);
+  const stats = await sendDueEvents(env, start, 'alarm');
+  assert.equal(stats.sent, 1);
+  const row = await proxy.env.DB.prepare(
+    'SELECT alert_id, fire_at, sent_at, status, push_ms, via FROM deliveries WHERE sub_id = ?'
+  ).bind(subId).first();
+  assert.equal(row.alert_id, 'evt:kraken:0');
+  assert.equal(row.fire_at, start);
+  assert.equal(row.status, 201);
+  assert.equal(row.via, 'alarm');
+  assert.ok(row.push_ms >= 0);
+  assert.ok(row.sent_at >= start);
+  const sent = await proxy.env.DB.prepare('SELECT sent_at FROM event_sent WHERE sub_id = ?').bind(subId).first();
+  assert.equal(sent.sent_at, row.sent_at);
 });

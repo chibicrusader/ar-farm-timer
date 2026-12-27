@@ -216,7 +216,7 @@ void main() {
       );
       expect(
         EventSchedule.nextOccurrenceUtc(EventSchedule.byId['gr']!, ArcheRageServer.na, now),
-        DateTime.utc(2026, 12, 26, 11, 21), // 06:21 EST
+        DateTime.utc(2026, 12, 26, 11, 20), // 06:20 EST
       );
       expect(
         EventSchedule.nextOccurrenceUtc(EventSchedule.byId['abyssal']!, ArcheRageServer.na, now),
@@ -273,6 +273,12 @@ void main() {
         DateTime.utc(2026, 12, 26, 23, 0), // Sun Dec 27 02:00 MSK
       );
     });
+  });
+
+  test('Grimghast Rift schedule subtitle uses :20 on NA and EU (RU)', () {
+    final gr = EventSchedule.byId['gr']!;
+    expect(gr.scheduleSummary(ArcheRageServer.na), 'Every 4h (IG clock · from 02:20 NA)');
+    expect(gr.scheduleSummary(ArcheRageServer.ru), 'Every 4h (IG clock · from 02:20 EU (RU))');
   });
 
   group('EventAlertController local-draft & zero-request guarantees', () {
