@@ -6,7 +6,7 @@
 // anything missed. See README.md for endpoints and deployment.
 
 import { sendWebPush, validateSubscriptionKeys } from './webpush.js';
-import { dueEventAlerts, validateEventPrefs, eventAlertTitle } from './events.js';
+import { dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody } from './events.js';
 
 const MAX_ALERTS_PER_SUB = 300;
 // Most ids one /schedule or /cancel request may touch (alerts + cancels).
@@ -819,7 +819,7 @@ export async function sendDueEvents(env, now = Date.now(), via = 'cron', budget 
     const alert = {
       id: `evt:${c.event.id}`,
       title: eventAlertTitle(c.event.name, c.lead),
-      body: `${c.event.categoryLabel} · ${serverLabel} server`,
+      body: eventAlertBody(c.event.name, c.lead, serverLabel),
       url: env.APP_URL,
     };
     let status = 0;

@@ -11,16 +11,33 @@ import 'push_service.dart';
 
 /// Fired in-app when a saved event alert hits its lead-time window while open.
 class EventAlertFire {
-  const EventAlertFire({required this.event, required this.occurrenceUtc, required this.leadMinutes});
+  const EventAlertFire({
+    required this.event,
+    required this.occurrenceUtc,
+    required this.leadMinutes,
+    this.server = ArcheRageServer.na,
+  });
 
   final GameEvent event;
   final DateTime occurrenceUtc;
   final int leadMinutes;
+  final ArcheRageServer server;
 
-  /// In-app copy. Lead 0 fires at the event start.
-  String get message => leadMinutes == 0
+  String get _minuteWord => leadMinutes == 1 ? 'minute' : 'minutes';
+
+  /// Title copy. Lead 0 fires at the event start.
+  /// Uses the configured lead, not the clock when the alert is shown.
+  String get title => leadMinutes == 0
       ? '${event.name} is live now!'
-      : '${event.name} starts in $leadMinutes min';
+      : '${event.name} starts in $leadMinutes $_minuteWord';
+
+  /// Body that repeats the minutes and names the server.
+  String get body => leadMinutes == 0
+      ? '${event.name} is starting now (${server.label})'
+      : '${event.name} is about to start in $leadMinutes $_minuteWord (${server.label})';
+
+  /// In-app snackbar copy: title and body together.
+  String get message => '$title\n$body';
 }
 
 class EventCommitResult {
@@ -218,7 +235,7 @@ class EventAlertController extends ChangeNotifier {
           if (!fireAt.isBefore(windowStart) && !fireAt.isAfter(now)) {
             final key = '${ev.id}|${occ.millisecondsSinceEpoch}|$lead';
             if (_firedKeys.add(key)) {
-              _alertStream.add(EventAlertFire(event: ev, occurrenceUtc: occ, leadMinutes: lead));
+              _alertStream.add(EventAlertFire(event: ev, occurrenceUtc: occ, leadMinutes: lead, server: _saved.server));
             }
           }
         }

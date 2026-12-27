@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import nodeCrypto from 'node:crypto';
 import { getPlatformProxy } from 'wrangler';
 import worker, { sendDueEvents, pruneSubscriptions } from '../src/index.js';
-import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle } from '../src/events.js';
+import { CORE_EVENTS, serverWallToUtcMs, occurrencesInWindow, dueEventAlerts, validateEventPrefs, eventAlertTitle, eventAlertBody } from '../src/events.js';
 
 const MOCK = 9924;
 let proxy;
@@ -350,7 +350,7 @@ test('lead 0 is accepted alone or with other leads and fires at the exact start'
   assert.equal(atStart[0].occurrenceUtc, start);
 
   assert.equal(eventAlertTitle('Kraken', 0), 'Kraken is live now!');
-  assert.equal(eventAlertTitle('Kraken', 15), 'Kraken in 15 min');
+  assert.equal(eventAlertTitle('Kraken', 15), 'Kraken starts in 15 minutes');
   assert.equal(eventAlertTitle('Kraken', 0).includes('0 min'), false);
 });
 
@@ -384,4 +384,19 @@ test('sendDueEvents sends lead 0 at the occurrence start and dedupes lead 0 sepa
   assert.equal(s2.due, 0);
   assert.equal(s2.sent, 0);
   assert.equal(pushes.length, 1);
+});
+
+test('event alert copy states the configured minutes, and lead 0 stays live now', () => {
+  for (const lead of [60, 30, 15, 10, 5]) {
+    assert.equal(eventAlertTitle('Kraken', lead), `Kraken starts in ${lead} minutes`);
+    assert.equal(eventAlertBody('Kraken', lead, 'NA'), `Kraken is about to start in ${lead} minutes (NA)`);
+    assert.equal(eventAlertTitle('Kraken', lead).includes('1h'), false);
+    assert.equal(/\bmin\b/.test(eventAlertTitle('Kraken', lead)), false);
+  }
+  assert.equal(eventAlertTitle('Kraken', 1), 'Kraken starts in 1 minute');
+  assert.equal(eventAlertBody('Kraken', 1, 'EU (RU)'), 'Kraken is about to start in 1 minute (EU (RU))');
+  assert.equal(eventAlertTitle('Kraken', 0), 'Kraken is live now!');
+  assert.equal(eventAlertBody('Kraken', 0, 'NA'), 'Kraken is starting now (NA)');
+  assert.equal(eventAlertBody('Golden Plains Battle (Halcyona War)', 60, 'EU (RU)'), 'Golden Plains Battle (Halcyona War) is about to start in 60 minutes (EU (RU))');
+  assert.equal(eventAlertTitle('Kraken', 60).includes('1h'), false);
 });

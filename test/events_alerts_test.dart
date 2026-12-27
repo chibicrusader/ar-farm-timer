@@ -459,7 +459,9 @@ void main() {
       expect(fired.length, 1);
       expect(fired.single.leadMinutes, 0);
       expect(fired.single.event.id, 'kraken');
-      expect(fired.single.message, 'Kraken is live now!');
+      expect(fired.single.title, 'Kraken is live now!');
+      expect(fired.single.body, 'Kraken is starting now (NA)');
+      expect(fired.single.message, 'Kraken is live now!\nKraken is starting now (NA)');
       expect(fired.single.message.contains('starts in 0'), isFalse);
 
       await sub.cancel();
@@ -481,16 +483,53 @@ void main() {
       ctrl.checkDueLocalAlerts();
       await Future<void>.delayed(Duration.zero);
       expect(fired.map((f) => f.leadMinutes).toList(), [15]);
-      expect(fired.single.message, 'Kraken starts in 15 min');
+      expect(fired.single.title, 'Kraken starts in 15 minutes');
+      expect(fired.single.body, 'Kraken is about to start in 15 minutes (NA)');
+      expect(fired.single.message, 'Kraken starts in 15 minutes\nKraken is about to start in 15 minutes (NA)');
 
       now = start;
       ctrl.checkDueLocalAlerts();
       await Future<void>.delayed(Duration.zero);
       expect(fired.map((f) => f.leadMinutes).toList(), [15, 0]);
-      expect(fired.last.message, 'Kraken is live now!');
+      expect(fired.last.title, 'Kraken is live now!');
+      expect(fired.last.body, 'Kraken is starting now (NA)');
 
       await sub.cancel();
       ctrl.dispose();
+    });
+  });
+
+  group('Event alert minutes wording', () {
+    test('pre-start copy spells out minutes, including 60, and live copy stays live', () {
+      final kraken = EventSchedule.byId['kraken']!;
+      for (final lead in [60, 30, 15, 10, 5]) {
+        final fire = EventAlertFire(
+          event: kraken,
+          occurrenceUtc: DateTime.utc(2026, 12, 26, 23, 30),
+          leadMinutes: lead,
+        );
+        expect(fire.title, 'Kraken starts in $lead minutes');
+        expect(fire.body, 'Kraken is about to start in $lead minutes (NA)');
+        expect(fire.title.contains('1h'), isFalse);
+        expect(fire.body.contains(' min '), isFalse);
+        expect(fire.body.endsWith(' min'), isFalse);
+      }
+      final live = EventAlertFire(
+        event: kraken,
+        occurrenceUtc: DateTime.utc(2026, 12, 26, 23, 30),
+        leadMinutes: 0,
+        server: ArcheRageServer.ru,
+      );
+      expect(live.title, 'Kraken is live now!');
+      expect(live.body, 'Kraken is starting now (EU (RU))');
+      expect(live.message.contains('0 minute'), isFalse);
+      final one = EventAlertFire(
+        event: kraken,
+        occurrenceUtc: DateTime.utc(2026, 12, 26, 23, 30),
+        leadMinutes: 1,
+      );
+      expect(one.title, 'Kraken starts in 1 minute');
+      expect(one.body, 'Kraken is about to start in 1 minute (NA)');
     });
   });
 

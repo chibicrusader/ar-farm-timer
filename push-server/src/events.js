@@ -320,7 +320,18 @@ export function validateEventPrefs(body) {
   };
 }
 
-/** Push title for an event alert. Lead 0 is the start itself. */
+function minuteWord(lead) {
+  return lead === 1 ? 'minute' : 'minutes';
+}
+
+/** Push title for an event alert. Uses the configured lead, not the clock at send time. */
 export function eventAlertTitle(eventName, lead) {
-  return lead === 0 ? `${eventName} is live now!` : `${eventName} in ${lead} min`;
+  if (lead === 0) return `${eventName} is live now!`;
+  return `${eventName} starts in ${lead} ${minuteWord(lead)}`;
+}
+
+/** Push body for an event alert. Lead 0 is the start itself. */
+export function eventAlertBody(eventName, lead, serverLabel) {
+  if (lead === 0) return `${eventName} is starting now (${serverLabel})`;
+  return `${eventName} is about to start in ${lead} ${minuteWord(lead)} (${serverLabel})`;
 }
